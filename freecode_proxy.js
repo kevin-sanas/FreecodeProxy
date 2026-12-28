@@ -209,13 +209,16 @@ try {
         const out = [];
         for (const c of content) {
           if (!c) continue;
-          if (c.type === "text") out.push({ type: "text", text: c.text });
-          else if (c.type === "input_text") out.push({ type: "text", text: c.text || "" });
-          else if (c.type === "image_url" && c.image_url) {
+          if (c.type === "text" || c.type === "input_text") {
+            const t = typeof c.text === "string" ? c.text : (c.text == null ? "" : String(c.text));
+            if (t.length) out.push({ type: "text", text: t });
+          } else if (c.type === "image_url" && c.image_url) {
             const src = c.image_url.url || "";
             const mm = /^data:(image\/[a-z+]+);base64,(.+)$/.exec(src);
             if (mm) out.push({ type: "image", source: { type: "base64", media_type: mm[1], data: mm[2] } });
             else out.push({ type: "text", text: "[image url unsupported]" });
+          } else if (c.type === "thinking" || c.type === "reasoning" || c.type === "redacted_thinking") {
+            continue;
           } else out.push({ type: "text", text: JSON.stringify(c) });
         }
         return out;
@@ -223,24 +226,41 @@ try {
       return content == null ? [] : [{ type: "text", text: String(content) }];
     }
 
-    function openaiToAnthropic(body) {
+    function openaiToAnthropic(body, toolNameMap) {
       const systemTexts = [];
       const messages = [];
+      const origToSafe = {};
+      const usedNames = new Set();
+      function sanitizeToolName(name) {
+        let n = String(name || "").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 60);
+        if (!n) n = "tool";
+        return n;
+      }
+      function uniqueSafe(orig) {
+        if (origToSafe[orig]) return origToSafe[orig];
+        const base = sanitizeToolName(orig);
+        let safe = base, i = 2;
+        while (usedNames.has(safe)) { safe = base.slice(0, 56) + "_" + (i++); }
+        usedNames.add(safe);
+        origToSafe[orig] = safe;
+        if (toolNameMap) toolNameMap[safe] = orig;
+        return safe;
+      }
       function pushMsg(role, content) {
+        if (!content || !content.length) return;
         const last = messages[messages.length - 1];
         if (last && last.role === role) last.content.push(...content);
         else messages.push({ role, content });
       }
       for (const m of body.messages || []) {
         if (m.role === "system" || m.role === "developer") {
-          if (typeof m.content === "string") systemTexts.push(m.content);
-          else if (Array.isArray(m.content)) for (const c of m.content) if (c.type === "text") systemTexts.push(c.text);
+          if (typeof m.content === "string") { if (m.content) systemTexts.push(m.content); }
+          else if (Array.isArray(m.content)) for (const c of m.content) if (c && c.type === "text" && c.text) systemTexts.push(c.text);
           continue;
         }
         if (m.role === "tool") {
-          // OpenAI tool result -> Anthropic user tool_result block
           const blocks = contentToBlocks(m.content);
-          pushMsg("user", [{ type: "tool_result", tool_use_id: m.tool_call_id || m.id || "", content: blocks.length ? blocks : [{ type: "text", text: "" }] }]);
+          pushMsg("user", [{ type: "tool_result", tool_use_id: m.tool_call_id || m.id || "", content: blocks.length ? blocks : [{ type: "text", text: "(empty)" }] }]);
           continue;
         }
         if (m.role === "assistant") {
@@ -248,34 +268,41 @@ try {
           if (Array.isArray(m.tool_calls)) {
             for (const tc of m.tool_calls) {
               let input = {};
-              try { input = tc.function && tc.function.arguments ? JSON.parse(tc.function.arguments) : {}; }
-              catch (e) { input = { _raw: tc.function ? tc.function.arguments : "" }; }
-              blocks.push({ type: "tool_use", id: tc.id || ("toolu_" + __crypto.randomUUID()), name: tc.function ? tc.function.name : "", input });
+              try {
+                const rawArgs = tc.function ? tc.function.arguments : "";
+                input = rawArgs ? (typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs) : {};
+              } catch (e) { input = { _raw: tc.function ? tc.function.arguments : "" }; }
+              if (!input || typeof input !== "object" || Array.isArray(input)) input = { value: input };
+              blocks.push({ type: "tool_use", id: tc.id || ("toolu_" + __crypto.randomUUID()), name: uniqueSafe(tc.function ? tc.function.name : ""), input });
             }
           }
           pushMsg("assistant", blocks);
           continue;
         }
-        // user (default)
         pushMsg("user", contentToBlocks(m.content));
       }
+      let maxTok = Number(body.max_tokens) || Number(body.max_completion_tokens) || 32768;
+      if (!isFinite(maxTok) || maxTok < 1) maxTok = 32768;
+      if (maxTok > 32768) maxTok = 32768;
       const out = {
         model: "freecode/free",
-        max_tokens: Number(body.max_tokens) || Number(body.max_completion_tokens) || 32768,
+        max_tokens: maxTok,
         stream: body.stream === true,
         messages
       };
       if (systemTexts.length) out.system = systemTexts.join("\n\n");
-      if (body.temperature !== undefined) out.temperature = body.temperature;
-      if (body.top_p !== undefined) out.top_p = body.top_p;
+      // Anthropic: temperature 与 top_p 二选一，优先 temperature
+      if (typeof body.temperature === "number") out.temperature = Math.max(0, Math.min(1, body.temperature));
+      else if (typeof body.top_p === "number") out.top_p = body.top_p;
       if (body.stop) out.stop_sequences = Array.isArray(body.stop) ? body.stop : [body.stop];
       if (Array.isArray(body.tools) && body.tools.length) {
         const tools = [];
         for (const t of body.tools) {
-          if (t && t.type === "function" && t.function) {
+          if (t && t.type === "function" && t.function && t.function.name) {
             const fn = t.function;
-            const params = fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} };
-            tools.push({ name: fn.name, description: fn.description || "", input_schema: params });
+            let params = fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} };
+            try { if (params && params["$schema"]) { params = Object.assign({}, params); delete params["$schema"]; } } catch (e) {}
+            tools.push({ name: uniqueSafe(fn.name), description: String(fn.description || "").slice(0, 20000), input_schema: params });
           }
         }
         if (tools.length) out.tools = tools;
@@ -285,7 +312,7 @@ try {
         if (tc === "auto") out.tool_choice = { type: "auto" };
         else if (tc === "required") out.tool_choice = { type: "any" };
         else if (tc === "none") out.tool_choice = { type: "none" };
-        else if (tc && tc.type === "function" && tc.function) out.tool_choice = { type: "tool", name: tc.function.name };
+        else if (tc && tc.type === "function" && tc.function) out.tool_choice = { type: "tool", name: uniqueSafe(tc.function.name) };
       }
       return out;
     }
@@ -298,7 +325,7 @@ try {
         if (cb.type === "tool_use") {
           const oi = state.nextToolIndex++;
           state.toolIndexByBlock.set(data.index, oi);
-          return { id, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { tool_calls: [{ index: oi, id: cb.id || ("toolu_" + __crypto.randomUUID()), type: "function", function: { name: cb.name, arguments: "" } }] }, finish_reason: null }] };
+          return { id, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { tool_calls: [{ index: oi, id: cb.id || ("toolu_" + __crypto.randomUUID()), type: "function", function: { name: (state.nameMap && state.nameMap[cb.name]) || cb.name, arguments: "" } }] }, finish_reason: null }] };
         }
         return null;
       }
@@ -373,9 +400,16 @@ try {
         const jwk = tokenState.cred.dpopPrivateJwk;
         const url = API_ORIGIN + "/api/workspace/inference/v1/messages";
         const conv = "ses_freecode_chat_" + __crypto.randomBytes(24).toString("hex");
-        const anthropic = openaiToAnthropic(bodyJson);
+        const toolNameMap = {};
+        const anthropic = openaiToAnthropic(bodyJson, toolNameMap);
         const stream = anthropic.stream === true;
+        // freecode 新版协议：桌面端推理请求需要 freecode_attempt（见官方 runtime.mjs 的 lo/uue 逻辑）
+        const attemptId = __crypto.randomUUID();
+        const attemptCreatedAt = Date.now();
+        anthropic.freecode_attempt = { id: attemptId, protocol: 2, created_at_ms: attemptCreatedAt };
         const payload = JSON.stringify(anthropic);
+        log("req model=" + bodyJson.model + " stream=" + stream + " msgs=" + ((bodyJson.messages || []).length) + " inTools=" + ((bodyJson.tools || []).length) + " outTools=" + ((anthropic.tools || []).length) + " max_tok=" + anthropic.max_tokens + " temp=" + anthropic.temperature + " top_p=" + anthropic.top_p + " choice=" + (anthropic.tool_choice ? JSON.stringify(anthropic.tool_choice) : "-") + " payloadBytes=" + Buffer.byteLength(payload));
+        const saveLastRequest = (errText) => { try { __fs.writeFileSync(__path.join(PROXY_DIR, "logs", "last-request.json"), JSON.stringify({ ts: new Date().toISOString(), error: String(errText || "").slice(0, 4000), anthropic }, null, 1)); } catch (eS) {} };
 
         const nowMs = Date.now();
         accountTurn = __crypto.randomUUID();
@@ -397,25 +431,33 @@ try {
           "x-freecode-desktop-funded-catalog": "1",
           "x-freecode-account-turn": accountTurn,
           "x-freecode-inference-progress": "1",
-          "x-freecode-resumable": "1",
-          "x-freecode-resume-id": __crypto.randomUUID(),
-          "x-freecode-resume-protocol": "2",
-          "x-freecode-resume-created-at": String(nowMs)
+          "x-freecode-resumable": "1"
         };
         for (const k of Object.keys(headers)) { if (headers[k] === undefined || headers[k] === null) delete headers[k]; }
         let finalBody = Buffer.from(payload, "utf8");
+        let sentGzip = false;
         try {
-          if (finalBody.length > 2048) {
-            finalBody = require("zlib").gzipSync(finalBody, { level: 1 });
+          // 新版服务端要求走 gzip + resume 头 + freecode_attempt 的续传协议（小请求也一样）
+          const gz = require("zlib").gzipSync(finalBody, { level: 1 });
+          if (gz && gz.length) {
+            finalBody = gz;
             headers["content-encoding"] = "gzip";
+            sentGzip = true;
           }
         } catch (eGz) { log("gzip fail, send plain: " + eGz.message); }
+        // 官方行为：只有真正 gzip 压缩时才附带 resume-id / protocol / created-at 头
+        if (sentGzip) {
+          headers["x-freecode-resume-id"] = attemptId;
+          headers["x-freecode-resume-protocol"] = "2";
+          headers["x-freecode-resume-created-at"] = String(attemptCreatedAt);
+        }
 
         const upstream = await fetch(url, { method: "POST", headers, body: finalBody });
 
         if (!upstream.ok) {
           const errText = await upstream.text().catch(() => "");
-          log("upstream error: " + upstream.status + " " + errText.slice(0, 300));
+          log("upstream error: " + upstream.status + " " + errText.slice(0, 1200));
+          saveLastRequest(errText);
           res.writeHead(upstream.status, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: { message: "freecode upstream " + upstream.status + ": " + errText.slice(0, 400), type: "upstream_error", code: upstream.status } }));
           return;
@@ -431,12 +473,14 @@ try {
           });
           const model = (bodyJson.model || "freecode/free");
           const chunkId = "chatcmpl-" + __crypto.randomUUID();
-          const streamState = { roleSent: false, toolIndexByBlock: new Map(), nextToolIndex: 0 };
+          const streamState = { roleSent: false, toolIndexByBlock: new Map(), nextToolIndex: 0, nameMap: toolNameMap };
           const reader = upstream.body.getReader();
           const decoder = new TextDecoder();
           let buf = "";
           let currentEvent = "";
           let sseStarted = false;
+          let wrapperError = 0;
+          let wrapperErrText = "";
           try {
             for (;;) {
               const { done, value } = await reader.read();
@@ -447,6 +491,7 @@ try {
                 const line = buf.slice(0, idx).replace(/\r$/, "");
                 buf = buf.slice(idx + 1);
                 const trimmed = line.trim();
+                if (wrapperError) { wrapperErrText += line + "\n"; continue; }
                 // inference-progress 进度行（{queued:...} / {status,headers}）
                 if (!sseStarted && trimmed.startsWith("{")) {
                   let pj = null;
@@ -454,11 +499,9 @@ try {
                   if (pj && pj.queued !== undefined) continue;
                   if (pj && typeof pj.status === "number" && Array.isArray(pj.headers)) {
                     if (pj.status >= 400) {
-                      log("stream upstream error status " + pj.status + " " + trimmed.slice(0, 200));
-                      res.write("data: " + JSON.stringify({ id: chunkId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n");
-                      res.write("data: [DONE]\n\n");
-                      res.end();
-                      return;
+                      wrapperError = pj.status;
+                      log("stream upstream error status " + pj.status + " headers=" + JSON.stringify(pj.headers));
+                      continue;
                     }
                     continue;
                   }
@@ -509,6 +552,22 @@ try {
                 }
               }
             }
+            if (wrapperError && buf && buf.trim()) { wrapperErrText += buf; }
+            if (wrapperError) {
+              const msgText = wrapperErrText.trim();
+              let errObj = {};
+              try {
+                const lines2 = msgText.split(/\r?\n/).filter(Boolean);
+                const ej = JSON.parse(lines2[lines2.length - 1] || msgText);
+                errObj = ej.error || ej;
+              } catch (eW) {}
+              log("stream upstream error body: " + msgText.slice(0, 1500));
+              saveLastRequest(msgText);
+              res.write("data: " + JSON.stringify({ error: { message: "freecode upstream " + wrapperError + ": " + String(errObj.message || msgText).slice(0, 1000), type: errObj.type || "upstream_error", code: errObj.code || wrapperError } }) + "\n\n");
+              res.write("data: [DONE]\n\n");
+              res.end();
+              return;
+            }
             res.write("data: [DONE]\n\n");
             res.end();
           } catch (e) {
@@ -555,7 +614,7 @@ try {
               msg.tool_calls = toolUses.map(tu => ({
                 id: tu.id || ("toolu_" + __crypto.randomUUID()),
                 type: "function",
-                function: { name: tu.name, arguments: JSON.stringify(tu.input ?? {}) }
+                function: { name: (toolNameMap[tu.name] || tu.name), arguments: JSON.stringify(tu.input ?? {}) }
               }));
             }
             let fr = data.stop_reason === "end_turn" ? "stop" : data.stop_reason === "max_tokens" ? "length" : data.stop_reason === "tool_use" ? "tool_calls" : data.stop_reason;
