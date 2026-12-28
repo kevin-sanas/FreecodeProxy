@@ -127,3 +127,19 @@
 - 可直接发行：`FreeCodeProxy-Setup.exe`（单文件安装包）、`FreeCodeProxy-win-x64.zip`（免安装便携版）——发布在 GitHub Releases
 - 本地归档（含分析产物与凭据）仅保存在本机私有目录，不入库、不公开
 - 运行要求：freecode 桌面版保持运行并登录；本地端口默认 5218（可配）；本地 Key 随机生成于 `config.json`（不入库）
+
+## 12. 2026-12-29 协议收紧：resumable attempt payload
+
+- 现象：WorkBuddy 里代理模型回复为空（WorkBuddy 日志显示 HTTP 200、finish_reason=stop、0 内容），freecode 原生正常；`logs/proxy.log` 只有 `stream upstream error status 400`（错误体是 NDJSON 最后一行，可能没有换行，必须把 reader 结束时残留的 `buf` 也处理掉才能看到）。
+- 真实错误：`Invalid resumable attempt payload.`（api_error）。连最简单的 hello 也 400 → 不是 WorkBuddy 工具参数问题，而是上游协议变了。
+- 查官方 `local/runtime.mjs`（在 `backup/app.asar` 里）的 `lo()/uue()` 还原规则：
+  - 桌面推理请求（`POST /api/workspace/inference/v1/messages`）body 需要顶层字段 `freecode_attempt: { id: <uuid>, protocol: 2, created_at_ms: <Date.now()> }`
+  - body 被 gzip 压缩（`content-encoding: gzip`）时同时带三个头：`x-freecode-resume-id`（= attempt id）、`x-freecode-resume-protocol: 2`、`x-freecode-resume-created-at`（= created_at_ms）
+  - `x-freecode-resumable: 1` 始终带。实测当前服务端连小请求也要求走 gzip+resume 头路径；plain body 即使带 `freecode_attempt` 仍报 `Invalid resumable attempt payload.`
+- 修复：hook 始终 gzip 请求体，并附带三个 resume 头 + `freecode_attempt`；实测恢复（大/小/工具/流式/非流式全通过）。
+- 顺手做的健壮性修复：
+  - 工具名清洗为 `[a-zA-Z0-9_-]{1,60}`（去重），响应里的 tool_calls.name 映射回原名
+  - 去掉 tool input_schema 顶层 `$schema`
+  - 过滤空 text 块、跳过空消息；空 tool_result 用 `(empty)`；temperature/top_p 只发一个；max_tokens 上限 32768
+  - 流式 upstream 错误返回 OpenAI `{error:...}` SSE 事件；非流式错误带真实 message；失败时把转换后的请求和错误写入 `logs/last-request.json` 方便排查
+- 经验：服务端协议会静默收紧，要保留详细请求/错误日志；直接对照官方 `runtime.mjs` 的请求构造函数是恢复兼容最快的方法。
