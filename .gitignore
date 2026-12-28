@@ -1,0 +1,24 @@
+# 本机运行时数据（含机器指纹、本地 API Key、原始程序备份、日志，不要提交）
+backup/
+logs/
+headers-template.json
+config.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.tmp
+
+# PyInstaller
+build/
+dist/
+*.spec
+
