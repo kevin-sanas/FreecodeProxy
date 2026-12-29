@@ -1,7 +1,7 @@
 {
   "version": "1.1.0",
-  "hook_version": "1.1.0",
+  "hook_version": "1.1.1",
   "hook_changed_at": "2026-12-29",
-  "notes": "1. 适配 freecode 新版 resumable attempt 协议（修复回复空白）\n2. 遇到官方 429 限流时自动等待并重试（遵守 retry-after）\n3. 工具名、空消息、$schema 等 WorkBuddy 兼容修复\n4. 新增软件内「检查更新」，可一键获取后续修复",
+  "notes": "1. 适配 freecode 新版 resumable attempt 协议（修复回复空白）\n2. 遇到官方 429 限流时自动等待并重试（流式/非流式，遵守 retry-after）\n3. 工具名、空消息、$schema 等 WorkBuddy 兼容修复\n4. 新增软件内「检查更新」，可一键获取后续修复",
   "releases_url": "https://github.com/kevin-sanas/FreecodeProxy/releases/latest"
 }
