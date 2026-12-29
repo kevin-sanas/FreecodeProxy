@@ -35,6 +35,14 @@
 
 > 之后保持 freecode 运行即可。在控制面板点「复制接入参数」就能拿到当前 Base URL / API Key / 模型名。
 
+## 🔄 软件内更新
+
+- 控制面板点 **「检查更新」**；每次启动 3 秒后也会自动检查一次 GitHub 上的最新版本
+- **反代补丁更新**（`freecode_proxy.js`）：提示确认后自动下载、把旧补丁备份到 `backup/hook-backups/`、关闭 freecode、用新补丁重新注入 asar、再自动启动 freecode —— 以后遇到协议/限流修复，点一次就行，不需要重新下载安装包
+- **主程序更新**：若有新版本会提示打开 GitHub Releases 下载新的 `FreeCodeProxy-Setup.exe`，退出本软件后运行安装包覆盖安装即可（配置保留）
+- 更新源：仓库 `main` 分支的 `version.json` + `freecode_proxy.js`（优先 raw.githubusercontent.com，失败自动回退 GitHub API）
+- 只从本仓库拉取更新，不需要也不会上传任何本机信息
+
 ## 🔌 接入客户端
 
 | 客户端 | 需要做什么 | 怎么选模型 |
@@ -128,6 +136,7 @@ python test_tools.py     # 工具调用（非流式 / 流式 / tool_result 回�
 | `quota.py` / `quota_gui.py` | 命令行额度 / 轻量悬浮窗 |
 | `test_client.py` / `test_tools.py` | 冒烟测试 / 工具调用测试 |
 | `packaging/installer_gui.py` | `FreeCodeProxy-Setup.exe` 安装程序源码 |
+| `version.json` | 当前版本号与更新说明，控制面板「检查更新」读取它 |
 | `docs/TECH_BREAKTHROUGH.md` | 逆向与反代技术复盘、踩坑记录、同类项目 checklist |
 
 安装/运行后还会生成本机文件（均在 `.gitignore` 中，不会提交）：
