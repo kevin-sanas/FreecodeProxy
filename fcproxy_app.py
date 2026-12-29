@@ -149,14 +149,9 @@ def _http_get_bytes(url: str, timeout: float = 25.0) -> bytes:
 
 
 def fetch_repo_file(rel_path: str, timeout: float = 25.0) -> bytes:
-    """优先 raw.githubusercontent.com；失败回退 GitHub API contents（base64）。"""
+    """优先 GitHub API contents（实时、不经过 raw CDN 缓存）；失败回退 raw.githubusercontent.com。"""
     slug = pc.REPO_SLUG
     errs = []
-    try:
-        url = "https://raw.githubusercontent.com/%s/main/%s?t=%d" % (slug, rel_path, int(time.time()))
-        return _http_get_bytes(url, timeout)
-    except Exception as e1:
-        errs.append("raw: " + str(e1))
     try:
         url = "https://api.github.com/repos/%s/contents/%s?ref=main&t=%d" % (slug, rel_path, int(time.time()))
         data = _http_get_bytes(url, timeout)
@@ -164,8 +159,13 @@ def fetch_repo_file(rel_path: str, timeout: float = 25.0) -> bytes:
         if isinstance(j, dict) and j.get("encoding") == "base64" and j.get("content"):
             return base64.b64decode(j["content"])
         raise RuntimeError("unexpected API response")
+    except Exception as e1:
+        errs.append("api: " + str(e1))
+    try:
+        url = "https://raw.githubusercontent.com/%s/main/%s?t=%d" % (slug, rel_path, int(time.time()))
+        return _http_get_bytes(url, timeout)
     except Exception as e2:
-        errs.append("api: " + str(e2))
+        errs.append("raw: " + str(e2))
         raise RuntimeError("; ".join(errs))
 
 
