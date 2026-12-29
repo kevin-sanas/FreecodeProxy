@@ -110,7 +110,7 @@ python test_tools.py     # 工具调用（非流式 / 流式 / tool_result 回�
 是。反代运行在 freecode 主进程里，所以必须保持 freecode 运行且已登录；退出 freecode 本地接口就不可用。
 
 **Q：freecode 更新后还能用吗？**
-小版本更新：退出 freecode → 控制面板点「安装 / 修复补丁」（或重新 `python install.py`）→ 启动 freecode。会自动适配新版本并刷新备份。若官方大改了登录/推理协议，需要更新 `freecode_proxy.js`（原理见 [技术复盘](docs/TECH_BREAKTHROUGH.md)）。
+小版本更新：退出 freecode → 控制面板点「安装 / 修复补丁」（或重新 `python install.py`）→ 启动 freecode。会自动适配新版本并刷新备份。若官方大改了登录/推理协议，需要更新 `freecode_proxy.js`（原理见 [原理与补丁说明](docs/TECH_BREAKTHROUGH.md)）。
 
 **Q：提示端口被占用怎么办？**
 默认 5218。被占用时 hook 会自动换下一个端口并写入 `logs/runtime.json`；为了让客户端连上，建议在 `config.json` 改一个空闲 `port`，再重跑一次安装（会同步更新 WorkBuddy/DSH 配置）。
@@ -137,7 +137,7 @@ python test_tools.py     # 工具调用（非流式 / 流式 / tool_result 回�
 | `test_client.py` / `test_tools.py` | 冒烟测试 / 工具调用测试 |
 | `packaging/installer_gui.py` | `FreeCodeProxy-Setup.exe` 安装程序源码 |
 | `version.json` | 当前版本号与更新说明，控制面板「检查更新」读取它 |
-| `docs/TECH_BREAKTHROUGH.md` | 逆向与反代技术复盘、踩坑记录、同类项目 checklist |
+| `docs/TECH_BREAKTHROUGH.md` | 简要说明：如何逆向 freecode、补丁怎么注入、上游协议要点与如何做新补丁 |
 
 安装/运行后还会生成本机文件（均在 `.gitignore` 中，不会提交）：
 
