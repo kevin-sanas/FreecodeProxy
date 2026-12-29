@@ -10,19 +10,24 @@
 
 依赖：Python 3 标准库（tkinter）。代理需 freecode 桌面版运行并登录。
 """
+import base64
 import ctypes
 import ctypes.wintypes as wt
+import hashlib
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import urllib.request
+import webbrowser
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 if getattr(sys, "frozen", False):
     ROOT = Path(sys.executable).resolve().parent
@@ -82,6 +87,88 @@ def freecode_running() -> bool:
         return False
 
 
+def enum_process_ids(exe_name: str):
+    ids = []
+    try:
+        TH32CS_SNAPPROCESS = 0x00000002
+        class PE(ctypes.Structure):
+            _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
+                        ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                        ("szExeFile", ctypes.c_wchar * 260)]
+        k = ctypes.windll.kernel32
+        snap = k.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap in (-1, 0xFFFFFFFFFFFFFFFF):
+            return ids
+        try:
+            e = PE(); e.dwSize = ctypes.sizeof(PE)
+            if k.Process32FirstW(snap, ctypes.byref(e)):
+                while True:
+                    if (e.szExeFile or "").lower() == exe_name.lower():
+                        ids.append(int(e.th32ProcessID))
+                    if not k.Process32NextW(snap, ctypes.byref(e)):
+                        break
+        finally:
+            k.CloseHandle(snap)
+    except Exception:
+        pass
+    return ids
+
+
+def terminate_processes(exe_name: str):
+    try:
+        k = ctypes.windll.kernel32
+        for pid in enum_process_ids(exe_name):
+            h = k.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+            if h:
+                try:
+                    k.TerminateProcess(h, 1)
+                finally:
+                    k.CloseHandle(h)
+    except Exception:
+        pass
+
+
+def _ver_tuple(v):
+    parts = []
+    for p in str(v or "").replace("-", ".").split("."):
+        try:
+            parts.append(int(p))
+        except Exception:
+            parts.append(0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:4])
+
+
+def _http_get_bytes(url: str, timeout: float = 25.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "FreeCodeProxy-Updater/" + pc.APP_VERSION, "Accept": "*/*", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def fetch_repo_file(rel_path: str, timeout: float = 25.0) -> bytes:
+    """优先 raw.githubusercontent.com；失败回退 GitHub API contents（base64）。"""
+    slug = pc.REPO_SLUG
+    errs = []
+    try:
+        url = "https://raw.githubusercontent.com/%s/main/%s?t=%d" % (slug, rel_path, int(time.time()))
+        return _http_get_bytes(url, timeout)
+    except Exception as e1:
+        errs.append("raw: " + str(e1))
+    try:
+        url = "https://api.github.com/repos/%s/contents/%s?ref=main&t=%d" % (slug, rel_path, int(time.time()))
+        data = _http_get_bytes(url, timeout)
+        j = json.loads(data.decode("utf-8"))
+        if isinstance(j, dict) and j.get("encoding") == "base64" and j.get("content"):
+            return base64.b64decode(j["content"])
+        raise RuntimeError("unexpected API response")
+    except Exception as e2:
+        errs.append("api: " + str(e2))
+        raise RuntimeError("; ".join(errs))
+
+
 def fetch_quota(port: int, key: str, timeout: float = 20.0):
     url = f"http://127.0.0.1:{port}/v1/quota"
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key})
@@ -112,6 +199,7 @@ class ProxyApp:
         self.root = root
         self.q = queue.Queue()
         self.busy = False
+        self.checking = False
         self.show_key = False
         self.install_dir = None
         self.injected = False
@@ -140,6 +228,8 @@ class ProxyApp:
         self.refresh_env()
         self.refresh()
         self._schedule_poll()
+        # 启动 3 秒后自动检查一次更新（只提示，不会在用户不知情时关闭 freecode）
+        self.root.after(3000, lambda: self._start_check(False))
 
     # ---------------- ttk 样式 ----------------
     def _init_style(self):
@@ -176,7 +266,7 @@ class ProxyApp:
         left = tk.Frame(head, bg=BG)
         left.pack(side="left", anchor="w")
         tk.Label(left, text="FreeCode Proxy", font=(FONT, 18, "bold"), bg=BG, fg=TEXT).pack(anchor="w")
-        tk.Label(left, text="免费的 DeepSeek 4.1 Flash · 本地 OpenAI 兼容网关", font=(FONT, 9), bg=BG, fg=SUBTEXT).pack(anchor="w")
+        tk.Label(left, text="免费的 DeepSeek 4.1 Flash · 本地 OpenAI 兼容网关 · v" + pc.APP_VERSION, font=(FONT, 9), bg=BG, fg=SUBTEXT).pack(anchor="w")
         self.var_top = tk.BooleanVar(value=False)
         ttk.Checkbutton(head, text="置顶", variable=self.var_top, style="Top.TCheckbutton",
                         command=self._toggle_top).pack(side="right", anchor="n")
@@ -237,6 +327,8 @@ class ProxyApp:
         self.btn_install.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.btn_uninstall = ttk.Button(btns2, text="卸载补丁", command=self.do_uninstall)
         self.btn_uninstall.pack(side="left", fill="x", expand=True, padx=4)
+        self.btn_check = ttk.Button(btns2, text="检查更新", command=lambda: self._start_check(True))
+        self.btn_check.pack(side="left", fill="x", expand=True, padx=4)
         self.btn_openlog = ttk.Button(btns2, text="打开日志", command=self.open_logs)
         self.btn_openlog.pack(side="left", fill="x", expand=True, padx=(4, 0))
 
@@ -358,9 +450,24 @@ class ProxyApp:
                     self.busy = False
                     self.refresh()
                     return
+                elif kind == "update_result":
+                    self.checking = False
+                    self._handle_update_result(payload)
+                elif kind == "update_error":
+                    self.checking = False
+                    err = str(payload.get("error", ""))
+                    self._status("更新失败：" + err[:120])
+                    if payload.get("manual"):
+                        messagebox.showwarning("更新失败", "无法完成更新：\n" + err[:400], parent=self.root)
+                elif kind == "update_applied":
+                    self.checking = False
+                    self.lbl_status.config(text=payload)
+                    self.refresh()
+                    self.root.after(1200, self.start_freecode)
+                    messagebox.showinfo("更新完成", payload, parent=self.root)
         except queue.Empty:
             pass
-        if self.busy:
+        if self.busy or self.checking:
             self.root.after(100, self._poll)
 
     def _apply(self, data):
@@ -477,6 +584,115 @@ class ProxyApp:
 
         threading.Thread(target=work, daemon=True).start()
         self.root.after(100, self._poll)
+
+
+    # ---------------- 自动更新（从 GitHub main 分支获取最新反代补丁） ----------------
+    def _start_check(self, manual: bool):
+        if self.checking:
+            return
+        self.checking = True
+        self._status("正在检查更新…")
+        threading.Thread(target=self._check_update_worker, args=(bool(manual),), daemon=True).start()
+        self.root.after(100, self._poll)
+
+    def _check_update_worker(self, manual: bool):
+        try:
+            vbytes = fetch_repo_file("version.json")
+            info = json.loads(vbytes.decode("utf-8"))
+            remote = str(info.get("version") or "")
+            hook_ver = str(info.get("hook_version") or remote)
+            hook_bytes = None
+            hook_changed = False
+            hb = fetch_repo_file("freecode_proxy.js")
+            if hb and len(hb) > 10000 and b"__PROXY_DIR__" in hb and b"x-freecode-account-turn" in hb:
+                hook_bytes = hb
+                local_hook = ROOT / "freecode_proxy.js"
+                if not local_hook.exists():
+                    hook_changed = True
+                else:
+                    local_bytes = local_hook.read_bytes()
+                    if hashlib.sha256(hb).hexdigest() != hashlib.sha256(local_bytes).hexdigest():
+                        # 忽略仅换行符差异
+                        if hb.replace(b"\r\n", b"\n").strip() != local_bytes.replace(b"\r\n", b"\n").strip():
+                            hook_changed = True
+            app_newer = _ver_tuple(remote) > _ver_tuple(pc.APP_VERSION)
+            self.q.put(("update_result", {"manual": manual, "info": info, "remote": remote, "hook_version": hook_ver,
+                                          "hook_bytes": hook_bytes, "hook_changed": hook_changed, "app_newer": app_newer}))
+        except Exception as e:
+            self.q.put(("update_error", {"manual": manual, "error": str(e)}))
+
+    def _handle_update_result(self, r):
+        manual = r.get("manual")
+        hook_changed = r.get("hook_changed")
+        app_newer = r.get("app_newer")
+        info = r.get("info") or {}
+        remote = r.get("remote") or "?"
+        if not hook_changed and not app_newer:
+            if manual:
+                messagebox.showinfo("检查更新", "当前已是最新版本（v%s）。" % pc.APP_VERSION, parent=self.root)
+            self._status("已检查更新：当前已是最新版本")
+            return
+        lines = []
+        if hook_changed:
+            lines.append("反代补丁有更新（v%s）。" % r.get("hook_version"))
+        if app_newer:
+            lines.append("主程序有新版本 v%s（当前 v%s）。" % (remote, pc.APP_VERSION))
+        notes = str(info.get("notes") or "").strip()
+        if notes:
+            lines.append("更新说明：" + notes)
+        if hook_changed:
+            msg = "\n".join(lines) + "\n\n是否立即下载并应用反代补丁更新？\n（应用时会自动关闭并重启 freecode，请先保存好未完成的工作）"
+            if messagebox.askyesno("发现新版本 v" + str(r.get("hook_version") or remote), msg, parent=self.root):
+                self.checking = True
+                self._status("正在下载并应用补丁更新…")
+                threading.Thread(target=self._apply_hook_update_worker,
+                                 args=(r.get("hook_bytes"), r.get("hook_version"), bool(app_newer), notes), daemon=True).start()
+                self.root.after(100, self._poll)
+            else:
+                self._status("已忽略本次更新，可随时点「检查更新」")
+        elif app_newer:
+            msg = "\n".join(lines) + "\n\n是否打开 GitHub Releases 页面下载新安装包？\n（下载后关闭本软件再运行安装包，会覆盖旧程序并保留配置）"
+            if messagebox.askyesno("发现新版本", msg, parent=self.root):
+                try:
+                    webbrowser.open(pc.RELEASES_URL)
+                except Exception:
+                    pass
+            else:
+                self._status("已忽略本次更新，可随时点「检查更新」")
+
+    def _apply_hook_update_worker(self, hook_bytes, hook_ver, app_newer=False, notes=""):
+        try:
+            import install as inst
+            # 1) 备份旧 hook
+            try:
+                old = ROOT / "freecode_proxy.js"
+                if old.exists():
+                    bdir = ROOT / "backup" / "hook-backups"
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(old, bdir / ("freecode_proxy." + time.strftime("%Y%m%d-%H%M%S") + ".js"))
+            except Exception:
+                pass
+            # 2) 写入新 hook
+            (ROOT / "freecode_proxy.js").write_bytes(hook_bytes)
+            # 3) 关闭 freecode 并重新注入
+            if freecode_running():
+                terminate_processes("freecode.exe")
+                time.sleep(2.5)
+            inst.install(self.install_dir)
+            cfg = pc.load_config()
+            cfg["hook_version"] = hook_ver
+            pc.save_config(cfg)
+            msg = "反代补丁已更新到 v%s，已重新注入并启动 freecode。" % hook_ver
+            if notes:
+                msg += "\n\n本次修复内容：\n" + notes
+            self.q.put(("update_applied", msg))
+            if app_newer:
+                try:
+                    webbrowser.open(pc.RELEASES_URL)
+                except Exception:
+                    pass
+        except Exception as e:
+            self.q.put(("update_error", {"manual": True, "error": "应用更新失败：" + str(e)}))
 
 
 if __name__ == "__main__":
