@@ -30,10 +30,11 @@ try {
     const FC_VERSION = USER_CONFIG.freecode_version || "0.1.0-rc.2044";
     const ENGINE_VERSION = USER_CONFIG.engine_version || "2.5.1";
 
+    const HOOK_VERSION = "1.1.0";
     function log(msg) {
       try { __fs.appendFileSync(LOG_FILE, new Date().toISOString() + " " + msg + "\n"); } catch (e) {}
     }
-    log("proxy module loaded");
+    log("proxy module loaded v" + HOOK_VERSION);
 
     // ---------------- Electron safeStorage 解密凭据 ----------------
     let electron;
