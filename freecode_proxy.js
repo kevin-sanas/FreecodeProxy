@@ -636,33 +636,54 @@ try {
           };
           await pumpStream(upstream);
         } else {
-          const text = await upstream.text();
-          // inference-progress 包装：跳过 {"queued":...} 与 {"status":...,"headers":[...]} 行，剩余为真正的响应 JSON
-          const lines = text.split(/\r?\n/);
-          const bodyLines = [];
-          for (const ln of lines) {
-            const t = ln.trim();
-            if (!t) continue;
-            if (t.startsWith("{")) {
-              let pj = null;
-              try { pj = JSON.parse(t); } catch (eP) {}
-              if (pj && pj.queued !== undefined) continue;
-              if (pj && typeof pj.status === "number" && Array.isArray(pj.headers)) continue;
+          let nonStreamRetries = 0;
+          let data = null;
+          for (;;) {
+            const text = await upstream.text();
+            // inference-progress 包装：跳过 {"queued":...} 与 {"status":...,"headers":[...]} 行，剩余为真正的响应 JSON
+            const lines = text.split(/\r?\n/);
+            const bodyLines = [];
+            for (const ln of lines) {
+              const t = ln.trim();
+              if (!t) continue;
+              if (t.startsWith("{")) {
+                let pj = null;
+                try { pj = JSON.parse(t); } catch (eP) {}
+                if (pj && pj.queued !== undefined) continue;
+                if (pj && typeof pj.status === "number" && Array.isArray(pj.headers)) continue;
+              }
+              bodyLines.push(ln);
             }
-            bodyLines.push(ln);
-          }
-          const finalText = bodyLines.join("\n").trim();
-          let data;
-          try { data = JSON.parse(finalText); } catch (e) { data = null; }
-          if (data && data.type === "error") {
-            const errObj = data.error || {};
-            const code = errObj.code || data.code || "upstream_error";
-            let status = 502;
-            if (code === "model_account_concurrency_limited" || errObj.type === "rate_limit_error") status = 429;
-            log("non-stream upstream error: " + code + " " + (errObj.message || "").slice(0, 120));
-            res.writeHead(status, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: { message: errObj.message || data.message || "upstream error", type: errObj.type || "upstream_error", code } }));
-            return;
+            const finalText = bodyLines.join("\n").trim();
+            data = null;
+            try { data = JSON.parse(finalText); } catch (e) { data = null; }
+            if (data && data.type === "error") {
+              const errObj = data.error || {};
+              const code = errObj.code || data.code || "upstream_error";
+              const isRate = (code === "model_rate_limited" || code === "model_account_concurrency_limited" || errObj.type === "rate_limit_error" || /rate.?limit|too many|faster/i.test(String(code) + " " + String(errObj.message || "")));
+              if (isRate && nonStreamRetries < 2) {
+                log("non-stream rate limit (" + code + "), retry #" + (nonStreamRetries + 1) + " after 41.5s");
+                saveLastRequest(finalText);
+                nonStreamRetries++;
+                await new Promise((r) => setTimeout(r, 41500));
+                upstream = await resendUpstream();
+                if (!upstream.ok) {
+                  const t2 = await upstream.text().catch(() => "");
+                  log("non-stream resend non-ok " + upstream.status + " " + t2.slice(0, 600));
+                  res.writeHead(upstream.status, { "content-type": "application/json" });
+                  res.end(JSON.stringify({ error: { message: "freecode upstream " + upstream.status + ": " + t2.slice(0, 800), type: "upstream_error", code: upstream.status } }));
+                  return;
+                }
+                continue;
+              }
+              let status = 502;
+              if (isRate || code === "model_account_concurrency_limited" || errObj.type === "rate_limit_error") status = 429;
+              log("non-stream upstream error: " + code + " " + (errObj.message || "").slice(0, 120));
+              res.writeHead(status, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: { message: errObj.message || data.message || "upstream error", type: errObj.type || "upstream_error", code } }));
+              return;
+            }
+            break;
           }
           if (data && Array.isArray(data.content)) {
             const blocks = data.content || [];
