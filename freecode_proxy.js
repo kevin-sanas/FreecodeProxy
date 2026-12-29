@@ -404,8 +404,8 @@ try {
         const anthropic = openaiToAnthropic(bodyJson, toolNameMap);
         const stream = anthropic.stream === true;
         // freecode 新版协议：桌面端推理请求需要 freecode_attempt（见官方 runtime.mjs 的 lo/uue 逻辑）
-        const attemptId = __crypto.randomUUID();
-        const attemptCreatedAt = Date.now();
+        let attemptId = __crypto.randomUUID();
+        let attemptCreatedAt = Date.now();
         anthropic.freecode_attempt = { id: attemptId, protocol: 2, created_at_ms: attemptCreatedAt };
         const payload = JSON.stringify(anthropic);
         log("req model=" + bodyJson.model + " stream=" + stream + " msgs=" + ((bodyJson.messages || []).length) + " inTools=" + ((bodyJson.tools || []).length) + " outTools=" + ((anthropic.tools || []).length) + " max_tok=" + anthropic.max_tokens + " temp=" + anthropic.temperature + " top_p=" + anthropic.top_p + " choice=" + (anthropic.tool_choice ? JSON.stringify(anthropic.tool_choice) : "-") + " payloadBytes=" + Buffer.byteLength(payload));
@@ -452,7 +452,37 @@ try {
           headers["x-freecode-resume-created-at"] = String(attemptCreatedAt);
         }
 
-        const upstream = await fetch(url, { method: "POST", headers, body: finalBody });
+        // 重新生成一次完整的上游请求（新的 attempt id / gzip / DPoP proof），用于 429 重试
+        const resendUpstream = async () => {
+          attemptId = __crypto.randomUUID();
+          attemptCreatedAt = Date.now();
+          anthropic.freecode_attempt = { id: attemptId, protocol: 2, created_at_ms: attemptCreatedAt };
+          const payload2 = JSON.stringify(anthropic);
+          headers.dpop = dpopProof(jwk, "POST", url, at);
+          let fb = Buffer.from(payload2, "utf8");
+          try {
+            const gz2 = require("zlib").gzipSync(fb, { level: 1 });
+            if (gz2 && gz2.length) {
+              fb = gz2;
+              headers["content-encoding"] = "gzip";
+              headers["x-freecode-resume-id"] = attemptId;
+              headers["x-freecode-resume-protocol"] = "2";
+              headers["x-freecode-resume-created-at"] = String(attemptCreatedAt);
+            }
+          } catch (e2) { log("resend gzip fail: " + e2.message); }
+          return await fetch(url, { method: "POST", headers, body: fb });
+        };
+
+        let upstream = await fetch(url, { method: "POST", headers, body: finalBody });
+        let httpRetries = 0;
+        while (!upstream.ok && upstream.status === 429 && httpRetries < 2) {
+          const ra = Number(upstream.headers.get("retry-after")) || 40;
+          const t429 = await upstream.text().catch(() => "");
+          log("upstream 429 (http): " + t429.slice(0, 300) + " -> wait " + ra + "s");
+          await new Promise((r) => setTimeout(r, ra * 1000 + 1500));
+          httpRetries++;
+          upstream = await resendUpstream();
+        }
 
         if (!upstream.ok) {
           const errText = await upstream.text().catch(() => "");
@@ -472,108 +502,138 @@ try {
             "x-proxy-model": "freecode/free"
           });
           const model = (bodyJson.model || "freecode/free");
-          const chunkId = "chatcmpl-" + __crypto.randomUUID();
-          const streamState = { roleSent: false, toolIndexByBlock: new Map(), nextToolIndex: 0, nameMap: toolNameMap };
-          const reader = upstream.body.getReader();
-          const decoder = new TextDecoder();
-          let buf = "";
-          let currentEvent = "";
-          let sseStarted = false;
-          let wrapperError = 0;
-          let wrapperErrText = "";
-          try {
-            for (;;) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buf += decoder.decode(value, { stream: true });
-              let idx;
-              while ((idx = buf.indexOf("\n")) >= 0) {
-                const line = buf.slice(0, idx).replace(/\r$/, "");
-                buf = buf.slice(idx + 1);
-                const trimmed = line.trim();
-                if (wrapperError) { wrapperErrText += line + "\n"; continue; }
-                // inference-progress 进度行（{queued:...} / {status,headers}）
-                if (!sseStarted && trimmed.startsWith("{")) {
-                  let pj = null;
-                  try { pj = JSON.parse(trimmed); } catch (eP) {}
-                  if (pj && pj.queued !== undefined) continue;
-                  if (pj && typeof pj.status === "number" && Array.isArray(pj.headers)) {
-                    if (pj.status >= 400) {
-                      wrapperError = pj.status;
-                      log("stream upstream error status " + pj.status + " headers=" + JSON.stringify(pj.headers));
+          const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+          let streamRetries = 0;
+
+          const pumpStream = async (upstreamIn) => {
+            const chunkId = "chatcmpl-" + __crypto.randomUUID();
+            const streamState = { roleSent: false, toolIndexByBlock: new Map(), nextToolIndex: 0, nameMap: toolNameMap };
+            const reader = upstreamIn.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            let currentEvent = "";
+            let sseStarted = false;
+            let wrapperError = 0;
+            let wrapperErrText = "";
+            let wrapperRetryAfter = 0;
+            let wrote = false;
+            const write = (str) => { wrote = true; res.write(str); };
+            try {
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                buf += decoder.decode(value, { stream: true });
+                let idx;
+                while ((idx = buf.indexOf("\n")) >= 0) {
+                  const line = buf.slice(0, idx).replace(/\r$/, "");
+                  buf = buf.slice(idx + 1);
+                  const trimmed = line.trim();
+                  if (wrapperError) { wrapperErrText += line + "\n"; continue; }
+                  // inference-progress 进度行（{queued:...} / {status,headers}）
+                  if (!sseStarted && trimmed.startsWith("{")) {
+                    let pj = null;
+                    try { pj = JSON.parse(trimmed); } catch (eP) {}
+                    if (pj && pj.queued !== undefined) continue;
+                    if (pj && typeof pj.status === "number" && Array.isArray(pj.headers)) {
+                      if (pj.status >= 400) {
+                        wrapperError = pj.status;
+                        for (const hp of pj.headers) {
+                          if (Array.isArray(hp) && String(hp[0]).toLowerCase() === "retry-after") wrapperRetryAfter = Number(hp[1]) || 0;
+                        }
+                        log("stream upstream error status " + pj.status + " headers=" + JSON.stringify(pj.headers));
+                        continue;
+                      }
                       continue;
                     }
-                    continue;
-                  }
-                  if (pj && pj.type === "message" && Array.isArray(pj.content)) {
-                    // 非 SSE 的 message 直接返回（个别情况）：转成单个 chunk
-                    const txt = (pj.content || []).filter(c => c.type === "text").map(c => c.text).join("");
-                    const delta = { role: "assistant", content: txt };
-                    const tus = (pj.content || []).filter(c => c.type === "tool_use");
-                    if (tus.length) delta.tool_calls = tus.map((tu, i) => ({ index: i, id: tu.id || ("toolu_" + __crypto.randomUUID()), type: "function", function: { name: tu.name, arguments: JSON.stringify(tu.input ?? {}) } }));
-                    res.write("data: " + JSON.stringify({ id: chunkId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: null }] }) + "\n\n");
-                    let fr = pj.stop_reason === "end_turn" ? "stop" : pj.stop_reason === "max_tokens" ? "length" : pj.stop_reason === "tool_use" ? "tool_calls" : (pj.stop_reason || "stop");
-                    res.write("data: " + JSON.stringify({ id: chunkId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: {}, finish_reason: fr }] }) + "\n\n");
-                    res.write("data: [DONE]\n\n");
-                    res.end();
-                    return;
-                  }
-                  continue;
-                }
-                if (line.startsWith("event:")) { currentEvent = line.slice(6).trim(); sseStarted = true; continue; }
-                if (line.startsWith("data:")) {
-                  sseStarted = true;
-                  const dataStr = line.slice(5).trim();
-                  if (!dataStr) continue;
-                  let data;
-                  try { data = JSON.parse(dataStr); } catch (e) { continue; }
-                  if (currentEvent === "message_start" && data.message && data.message.usage) {
-                    streamState.inputTokens = data.message.usage.input_tokens || 0;
-                    continue;
-                  }
-                  if (currentEvent === "content_block_start" && data.content_block) {
-                    const cbT = data.content_block.type;
-                    if (cbT === "text" || cbT === "tool_use" || cbT === "thinking") {
-                      if (!streamState.roleSent) {
-                        streamState.roleSent = true;
-                        const start = { id: chunkId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] };
-                        res.write("data: " + JSON.stringify(start) + "\n\n");
-                      }
-                      if (cbT === "text" || cbT === "thinking") continue;
+                    if (pj && pj.type === "message" && Array.isArray(pj.content)) {
+                      // 非 SSE 的 message 直接返回（个别情况）：转成单个 chunk
+                      const txt = (pj.content || []).filter(c => c.type === "text").map(c => c.text).join("");
+                      const delta = { role: "assistant", content: txt };
+                      const tus = (pj.content || []).filter(c => c.type === "tool_use");
+                      if (tus.length) delta.tool_calls = tus.map((tu, i) => ({ index: i, id: tu.id || ("toolu_" + __crypto.randomUUID()), type: "function", function: { name: (toolNameMap[tu.name] || tu.name), arguments: JSON.stringify(tu.input ?? {}) } }));
+                      write("data: " + JSON.stringify({ id: chunkId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: null }] }) + "\n\n");
+                      let fr = pj.stop_reason === "end_turn" ? "stop" : pj.stop_reason === "max_tokens" ? "length" : pj.stop_reason === "tool_use" ? "tool_calls" : (pj.stop_reason || "stop");
+                      write("data: " + JSON.stringify({ id: chunkId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: {}, finish_reason: fr }] }) + "\n\n");
+                      write("data: [DONE]\n\n");
+                      res.end();
+                      return;
                     }
+                    continue;
                   }
-                  const chunk = anthropicChunkToOpenaiChunk(currentEvent, data, model, chunkId, streamState);
-                  if (chunk) res.write("data: " + JSON.stringify(chunk) + "\n\n");
-                  if (currentEvent === "message_stop") {
-                    res.write("data: [DONE]\n\n");
-                    res.end();
-                    return;
+                  if (line.startsWith("event:")) { currentEvent = line.slice(6).trim(); sseStarted = true; continue; }
+                  if (line.startsWith("data:")) {
+                    sseStarted = true;
+                    const dataStr = line.slice(5).trim();
+                    if (!dataStr) continue;
+                    let data;
+                    try { data = JSON.parse(dataStr); } catch (e) { continue; }
+                    if (currentEvent === "message_start" && data.message && data.message.usage) {
+                      streamState.inputTokens = data.message.usage.input_tokens || 0;
+                      continue;
+                    }
+                    if (currentEvent === "content_block_start" && data.content_block) {
+                      const cbT = data.content_block.type;
+                      if (cbT === "text" || cbT === "tool_use" || cbT === "thinking") {
+                        if (!streamState.roleSent) {
+                          streamState.roleSent = true;
+                          const start = { id: chunkId, object: "chat.completion.chunk", model, choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] };
+                          write("data: " + JSON.stringify(start) + "\n\n");
+                        }
+                        if (cbT === "text" || cbT === "thinking") continue;
+                      }
+                    }
+                    const chunk = anthropicChunkToOpenaiChunk(currentEvent, data, model, chunkId, streamState);
+                    if (chunk) write("data: " + JSON.stringify(chunk) + "\n\n");
+                    if (currentEvent === "message_stop") {
+                      write("data: [DONE]\n\n");
+                      res.end();
+                      return;
+                    }
                   }
                 }
               }
-            }
-            if (wrapperError && buf && buf.trim()) { wrapperErrText += buf; }
-            if (wrapperError) {
-              const msgText = wrapperErrText.trim();
-              let errObj = {};
-              try {
-                const lines2 = msgText.split(/\r?\n/).filter(Boolean);
-                const ej = JSON.parse(lines2[lines2.length - 1] || msgText);
-                errObj = ej.error || ej;
-              } catch (eW) {}
-              log("stream upstream error body: " + msgText.slice(0, 1500));
-              saveLastRequest(msgText);
-              res.write("data: " + JSON.stringify({ error: { message: "freecode upstream " + wrapperError + ": " + String(errObj.message || msgText).slice(0, 1000), type: errObj.type || "upstream_error", code: errObj.code || wrapperError } }) + "\n\n");
-              res.write("data: [DONE]\n\n");
+              if (wrapperError && buf && buf.trim()) wrapperErrText += buf;
+              if (wrapperError) {
+                const msgText = wrapperErrText.trim();
+                let errObj = {};
+                try {
+                  const lines2 = msgText.split(/\r?\n/).filter(Boolean);
+                  const ej = JSON.parse(lines2[lines2.length - 1] || msgText);
+                  errObj = ej.error || ej;
+                } catch (eW) {}
+                log("stream upstream error body: " + msgText.slice(0, 1500));
+                saveLastRequest(msgText);
+                // 429 且尚未向客户端写过任何数据 → 按 retry-after 等待后自动重试（最多 2 次）
+                if (wrapperError === 429 && !wrote && streamRetries < 2) {
+                  try { await reader.cancel(); } catch (eC) {}
+                  const waitSec = wrapperRetryAfter || 40;
+                  streamRetries++;
+                  log("upstream 429 (stream): retry #" + streamRetries + " after " + waitSec + "s");
+                  await sleepMs(waitSec * 1000 + 1500);
+                  const up2 = await resendUpstream();
+                  if (!up2.ok) {
+                    const t2 = await up2.text().catch(() => "");
+                    log("resend non-ok " + up2.status + " " + t2.slice(0, 600));
+                    write("data: " + JSON.stringify({ error: { message: "freecode upstream " + up2.status + ": " + t2.slice(0, 800), type: "upstream_error", code: up2.status } }) + "\n\n");
+                    write("data: [DONE]\n\n");
+                    res.end();
+                    return;
+                  }
+                  return await pumpStream(up2);
+                }
+                write("data: " + JSON.stringify({ error: { message: "freecode upstream " + wrapperError + ": " + String(errObj.message || msgText).slice(0, 1000), type: errObj.type || "upstream_error", code: errObj.code || wrapperError } }) + "\n\n");
+                write("data: [DONE]\n\n");
+                res.end();
+                return;
+              }
+              write("data: [DONE]\n\n");
               res.end();
-              return;
+            } catch (e) {
+              log("stream error: " + (e.stack || e));
+              try { res.end(); } catch (e2) {}
             }
-            res.write("data: [DONE]\n\n");
-            res.end();
-          } catch (e) {
-            log("stream error: " + (e.stack || e));
-            try { res.end(); } catch (e2) {}
-          }
+          };
+          await pumpStream(upstream);
         } else {
           const text = await upstream.text();
           // inference-progress 包装：跳过 {"queued":...} 与 {"status":...,"headers":[...]} 行，剩余为真正的响应 JSON
