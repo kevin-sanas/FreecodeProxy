@@ -40,7 +40,7 @@
 - 控制面板点 **「检查更新」**；每次启动 3 秒后也会自动检查一次 GitHub 上的最新版本
 - **反代补丁更新**（`freecode_proxy.js`）：提示确认后自动下载、把旧补丁备份到 `backup/hook-backups/`、关闭 freecode、用新补丁重新注入 asar、再自动启动 freecode —— 以后遇到协议/限流修复，点一次就行，不需要重新下载安装包
 - **主程序更新**：若有新版本会提示打开 GitHub Releases 下载新的 `FreeCodeProxy-Setup.exe`，退出本软件后运行安装包覆盖安装即可（配置保留）
-- 更新源：仓库 `main` 分支的 `version.json` + `freecode_proxy.js`（优先 raw.githubusercontent.com，失败自动回退 GitHub API）
+- 更新源：仓库 `main` 分支的 `version.json` + `freecode_proxy.js`（优先用 GitHub API contents 实时读取，失败自动回退 raw.githubusercontent.com）
 - 只从本仓库拉取更新，不需要也不会上传任何本机信息
 
 ## 🔌 接入客户端
