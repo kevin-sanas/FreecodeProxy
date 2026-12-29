@@ -143,3 +143,11 @@
   - 过滤空 text 块、跳过空消息；空 tool_result 用 `(empty)`；temperature/top_p 只发一个；max_tokens 上限 32768
   - 流式 upstream 错误返回 OpenAI `{error:...}` SSE 事件；非流式错误带真实 message；失败时把转换后的请求和错误写入 `logs/last-request.json` 方便排查
 - 经验：服务端协议会静默收紧，要保留详细请求/错误日志；直接对照官方 `runtime.mjs` 的请求构造函数是恢复兼容最快的方法。
+
+## 13. 2026-12-29 官方限速 429 与自动重试
+
+- 现象：WorkBuddy 报 `freecode upstream 429: You are sending requests faster than Free Code allows. Try again in 40 seconds.`；日志显示 04:30:01 / 04:30:14 / 04:30:19 三次请求中第三次 429（`retry-after: 40`）。
+- 原因：上游按频率/用量限流（免费额度）；WorkBuddy 的 agent 每执行一步工具就发一次模型请求，且上下文很大（150 条消息、约 670 KB payload），容易触发。这是官方限速，不是协议错误。
+- 处理：hook 对 HTTP 429（非流式）与流式 NDJSON 包装中的 429 自动重试：读取 `retry-after`（或 wrapper headers 里的同名头），等待 `retry-after + 1.5s`，重新生成 `freecode_attempt` / DPoP proof / gzip 后重发，最多 2 次；仅在尚未向客户端写出任何数据时重试。
+- 验证：连续发 5 次小请求，第 3、5 次触发 429 后自动等待 56s / 53s 重试并成功返回，客户端不再弹错。
+- 使用建议：这是官方免费额度限速；触发后代理会等几十秒再继续，属正常现象；不要高频共享/分发 token。
