@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0",
-  "hook_version": "1.1.1",
-  "hook_changed_at": "2026-12-29",
-  "notes": "1. 适配 freecode 新版 resumable attempt 协议（修复回复空白）\n2. 遇到官方 429 限流时自动等待并重试（流式/非流式，遵守 retry-after）\n3. 工具名、空消息、$schema 等 WorkBuddy 兼容修复\n4. 新增软件内「检查更新」，可一键获取后续修复",
+  "version": "1.2.0",
+  "hook_version": "1.2.0",
+  "hook_changed_at": "2026-12-30",
+  "notes": "1. 新增 /v1/responses（OpenAI Responses API）适配层，支持 Codex 接入：非流式、SSE 流式、function/custom 工具调用与回程\n2. 新增 Codex、Grok Build 接入配置脚本（python integrations.py codex / grokbuild），自动备份并可一键移除\n3. 保留原有 /v1/chat/completions 与 /v1/models 行为不变，Grok Build BYOK 直接走 Chat Completions\n4. Antigravity 2.37.0 未提供自定义 OpenAI 端点配置，暂无原生接入方式（详见 README）",
   "releases_url": "https://github.com/kevin-sanas/FreecodeProxy/releases/latest"
 }

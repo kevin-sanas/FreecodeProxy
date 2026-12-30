@@ -203,6 +203,179 @@ def dsh_remove() -> str:
     return "；".join(msgs) if msgs else "DSH 无需清理"
 
 
+# --------------------------------------------------------------------------
+# Codex（OpenAI Responses 协议，经本代理 /v1/responses）
+# --------------------------------------------------------------------------
+CODEX_CONFIG = HOME / ".codex" / "config.toml"
+CODEX_STATE = INT_BACKUP / "codex-proxy-state.json"
+CODEX_BEGIN = "# >>> FreeCodeProxy: codex >>>"
+CODEX_END = "# <<< FreeCodeProxy: codex <<<"
+
+
+def _toml_quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _strip_marked_block(lines, begin: str, end: str):
+    out, skipping = [], False
+    for ln in lines:
+        if ln.strip() == begin:
+            skipping = True
+            continue
+        if skipping:
+            if ln.strip() == end:
+                skipping = False
+            continue
+        out.append(ln)
+    return out
+
+
+def _top_level_end(lines) -> int:
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*\[", ln):
+            return i
+    return len(lines)
+
+
+def codex_add() -> str:
+    if not CODEX_CONFIG.exists():
+        return "未找到 ~/.codex/config.toml，跳过"
+    original = CODEX_CONFIG.read_text(encoding="utf-8")
+    _backup_once(CODEX_CONFIG, "codex-config.toml.orig")
+    INT_BACKUP.mkdir(parents=True, exist_ok=True)
+    state = {}
+    if CODEX_STATE.exists():
+        try:
+            state = json.loads(CODEX_STATE.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+    lines = _strip_marked_block(original.splitlines(), CODEX_BEGIN, CODEX_END)
+    wanted = {"model_provider": "freecode-proxy", "model": "freecode-free"}
+    for key, val in wanted.items():
+        top_end = _top_level_end(lines)
+        idx = None
+        for i in range(top_end):
+            if re.match(r"^\s*" + re.escape(key) + r"\s*=", lines[i]):
+                idx = i
+                break
+        if key not in state:
+            state[key] = lines[idx] if idx is not None else None
+        new_line = "%s = %s" % (key, _toml_quote(val))
+        if idx is not None:
+            lines[idx] = new_line
+        else:
+            # 顶层键必须位于第一个 [table] 之前
+            lines.insert(0, new_line)
+    key = get_api_key()
+    block = [
+        "",
+        CODEX_BEGIN,
+        "[model_providers.freecode-proxy]",
+        'name = "FreeCode Proxy"',
+        "base_url = %s" % _toml_quote(_base_url()),
+        'wire_api = "responses"',
+        'http_headers = { "Authorization" = %s }' % _toml_quote("Bearer " + key),
+        CODEX_END,
+        "",
+    ]
+    CODEX_CONFIG.write_text("\n".join(lines + block), encoding="utf-8")
+    CODEX_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    return "Codex 已配置 provider freecode-proxy（wire_api=responses，模型 freecode-free）；原默认模型/提供商已记录，重启 Codex 生效"
+
+
+def codex_remove() -> str:
+    if not CODEX_CONFIG.exists():
+        return "未找到 ~/.codex/config.toml，跳过"
+    original = CODEX_CONFIG.read_text(encoding="utf-8")
+    if CODEX_BEGIN not in original:
+        return "Codex 无 freecode-proxy 配置，跳过"
+    state = {}
+    if CODEX_STATE.exists():
+        try:
+            state = json.loads(CODEX_STATE.read_text(encoding="utf-8"))
+        except Exception:
+            state = {}
+    lines = _strip_marked_block(original.splitlines(), CODEX_BEGIN, CODEX_END)
+    ours = {"model_provider": "freecode-proxy", "model": "freecode-free"}
+    for key, val in ours.items():
+        top_end = _top_level_end(lines)
+        idx = None
+        for i in range(top_end):
+            if re.match(r"^\s*" + re.escape(key) + r"\s*=", lines[i]):
+                idx = i
+                break
+        if idx is None:
+            continue
+        prev = state.get(key)
+        if prev:
+            lines[idx] = prev
+        elif re.match(r"^\s*" + re.escape(key) + r"\s*=\s*[\"']" + re.escape(val) + r"[\"']\s*$", lines[idx]):
+            lines.pop(idx)
+    CODEX_CONFIG.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
+    if CODEX_STATE.exists():
+        CODEX_STATE.unlink()
+    return "Codex 已移除 freecode-proxy provider，并恢复原默认模型/提供商"
+
+
+# --------------------------------------------------------------------------
+# Grok Build（Cursor 分支，BYOK → openAIBaseUrl + /chat/completions）
+# --------------------------------------------------------------------------
+GROK_BYOK = HOME / ".grok" / "build-desktop" / "byok.json"
+GROK_STATE = INT_BACKUP / "grokbuild-byok-state.json"
+
+
+def grokbuild_add() -> str:
+    if not GROK_BYOK.exists():
+        return "未找到 ~/.grok/build-desktop/byok.json，跳过"
+    try:
+        obj = json.loads(GROK_BYOK.read_text(encoding="utf-8"))
+    except Exception as e:
+        return "Grok Build byok.json 解析失败: %s" % e
+    if not isinstance(obj, dict):
+        return "Grok Build byok.json 不是对象，跳过"
+    _backup_once(GROK_BYOK, "grokbuild-byok.json.orig")
+    INT_BACKUP.mkdir(parents=True, exist_ok=True)
+    if not GROK_STATE.exists():
+        prev = {k: obj.get(k) for k in ("openAIKey", "openAIBaseUrl", "useOpenAIKey")}
+        GROK_STATE.write_text(json.dumps(prev, ensure_ascii=False, indent=2), encoding="utf-8")
+    obj["openAIKey"] = get_api_key()
+    obj["openAIBaseUrl"] = _base_url()
+    obj["useOpenAIKey"] = True
+    GROK_BYOK.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    return "Grok Build 已写入 OpenAI BYOK 配置（%s）；还需在 Grok Build 设置中启用 BYOK/OpenAI Key 并勾选模型，随后重启应用" % _base_url()
+
+
+def grokbuild_remove() -> str:
+    if not GROK_BYOK.exists():
+        return "未找到 ~/.grok/build-desktop/byok.json，跳过"
+    if not GROK_STATE.exists():
+        return "未找到 Grok Build 配置备份状态，跳过"
+    try:
+        obj = json.loads(GROK_BYOK.read_text(encoding="utf-8"))
+        prev = json.loads(GROK_STATE.read_text(encoding="utf-8"))
+    except Exception as e:
+        return "Grok Build 配置读取失败: %s" % e
+    for k in ("openAIKey", "openAIBaseUrl", "useOpenAIKey"):
+        if k in prev:
+            obj[k] = prev[k]
+    GROK_BYOK.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    GROK_STATE.unlink()
+    return "Grok Build 已恢复原有 BYOK 配置"
+
+
 if __name__ == "__main__":
+    import sys as _cli_sys
+    _args = _cli_sys.argv[1:]
+    if _args:
+        _action = _args[0]
+        _table = {
+            "codex": codex_add, "codex-remove": codex_remove,
+            "grokbuild": grokbuild_add, "grokbuild-remove": grokbuild_remove,
+        }
+        if _action in _table:
+            print(_table[_action]())
+        else:
+            print("用法: python integrations.py [codex|codex-remove|grokbuild|grokbuild-remove]")
+        _cli_sys.exit(0)
     print("workbuddy_add:", workbuddy_add())
     print("dsh_add:", dsh_add())

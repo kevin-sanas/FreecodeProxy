@@ -30,7 +30,7 @@ try {
     const FC_VERSION = USER_CONFIG.freecode_version || "0.1.0-rc.2044";
     const ENGINE_VERSION = USER_CONFIG.engine_version || "2.5.1";
 
-    const HOOK_VERSION = "1.1.0";
+    const HOOK_VERSION = "1.2.0";
     function log(msg) {
       try { __fs.appendFileSync(LOG_FILE, new Date().toISOString() + " " + msg + "\n"); } catch (e) {}
     }
@@ -731,6 +731,379 @@ try {
       }
     }
 
+    // ---------------- OpenAI Responses API 适配（Codex 等客户端） ----------------
+    // Codex 使用 /v1/responses（input/instructions/tools/function_call_output 与流式事件）。
+    // 这里把 Responses 请求翻译成已有的 Chat Completions 流程，再把结果/流翻译回 Responses。
+    function responsesContentToChat(content) {
+      if (content == null) return "";
+      if (typeof content === "string") return content;
+      if (!Array.isArray(content)) {
+        try { return JSON.stringify(content); } catch (e) { return String(content); }
+      }
+      const out = [];
+      for (const p of content) {
+        if (p == null) continue;
+        if (typeof p === "string") { if (p) out.push({ type: "text", text: p }); continue; }
+        const t = p.type || "";
+        if (t === "input_text" || t === "output_text" || t === "text") {
+          const txt = p.text == null ? "" : String(p.text);
+          if (txt) out.push({ type: "text", text: txt });
+        } else if (t === "input_image") {
+          let url = "";
+          if (typeof p.image_url === "string") url = p.image_url;
+          else if (p.image_url && typeof p.image_url.url === "string") url = p.image_url.url;
+          if (url) out.push({ type: "image_url", image_url: { url } });
+        } else if (t === "refusal" && typeof p.refusal === "string") {
+          out.push({ type: "text", text: p.refusal });
+        }
+      }
+      if (!out.length) return "";
+      if (out.every((x) => x.type === "text")) return out.map((x) => x.text).join("");
+      return out;
+    }
+
+    function responsesToolToChatFunction(t) {
+      if (!t || typeof t !== "object") return null;
+      const type = t.type || "function";
+      if (type === "function" && t.name) {
+        return {
+          custom: false,
+          def: { type: "function", function: {
+            name: t.name,
+            description: String(t.description || ""),
+            parameters: (t.parameters && typeof t.parameters === "object") ? t.parameters : { type: "object", properties: {} }
+          } }
+        };
+      }
+      if (type === "custom" && t.name) {
+        // Codex 的自由文本工具（如 apply_patch）压缩成单字符串参数函数，回程再还原成 custom_tool_call
+        return {
+          custom: true,
+          def: { type: "function", function: {
+            name: t.name,
+            description: String(t.description || "") + "\n\n把该工具的完整原始输入文本放在 input 字符串中。",
+            parameters: {
+              type: "object",
+              properties: { input: { type: "string", description: "Complete raw input text for this tool." } },
+              required: ["input"],
+              additionalProperties: false
+            }
+          } }
+        };
+      }
+      return null;
+    }
+
+    function responsesToChat(bodyJson) {
+      const customTools = new Set();
+      const messages = [];
+      const addAssistantToolCall = (tc) => {
+        let last = messages[messages.length - 1];
+        if (!last || last.role !== "assistant" || !last.__responsesToolTurn) {
+          last = { role: "assistant", content: "", tool_calls: [], __responsesToolTurn: true };
+          messages.push(last);
+        }
+        if (!Array.isArray(last.tool_calls)) last.tool_calls = [];
+        last.tool_calls.push(tc);
+      };
+      if (typeof bodyJson.instructions === "string" && bodyJson.instructions.trim()) {
+        messages.push({ role: "system", content: bodyJson.instructions });
+      }
+      const input = bodyJson.input;
+      if (typeof input === "string") {
+        messages.push({ role: "user", content: input });
+      } else if (Array.isArray(input)) {
+        for (const item of input) {
+          if (item == null) continue;
+          if (typeof item === "string") { messages.push({ role: "user", content: item }); continue; }
+          const type = item.type || (item.role ? "message" : "");
+          if (type === "message") {
+            const role = item.role === "developer" ? "system" : (item.role || "user");
+            const msg = { role, content: responsesContentToChat(item.content) };
+            if (role === "assistant") msg.__responsesToolTurn = true;
+            messages.push(msg);
+          } else if (type === "function_call") {
+            let args = item.arguments;
+            if (typeof args !== "string") args = JSON.stringify(args == null ? {} : args);
+            addAssistantToolCall({ id: item.call_id || item.id || ("call_" + __crypto.randomUUID()), type: "function", function: { name: item.name || "", arguments: args } });
+          } else if (type === "custom_tool_call") {
+            if (item.name) customTools.add(item.name);
+            let raw = item.input;
+            if (typeof raw !== "string") raw = JSON.stringify(raw == null ? "" : raw);
+            addAssistantToolCall({ id: item.call_id || item.id || ("call_" + __crypto.randomUUID()), type: "function", function: { name: item.name || "", arguments: JSON.stringify({ input: raw }) } });
+          } else if (type === "function_call_output" || type === "custom_tool_call_output") {
+            messages.push({ role: "tool", tool_call_id: item.call_id || item.id || "", content: responsesContentToChat(item.output) });
+          }
+          // reasoning / web_search_call 等条目上游不支持，直接跳过
+        }
+      }
+      const chat = { model: bodyJson.model || "freecode-free", messages, stream: bodyJson.stream === true };
+      const maxTok = Number(bodyJson.max_output_tokens);
+      if (isFinite(maxTok) && maxTok > 0) chat.max_tokens = maxTok;
+      if (typeof bodyJson.temperature === "number") chat.temperature = bodyJson.temperature;
+      if (typeof bodyJson.top_p === "number") chat.top_p = bodyJson.top_p;
+      const chatTools = [];
+      for (const t of (Array.isArray(bodyJson.tools) ? bodyJson.tools : [])) {
+        const f = responsesToolToChatFunction(t);
+        if (!f) continue;
+        if (f.custom) customTools.add(t.name);
+        chatTools.push(f.def);
+      }
+      if (chatTools.length) {
+        chat.tools = chatTools;
+        const tc = bodyJson.tool_choice;
+        if (tc === "auto" || tc === "none" || tc === "required") chat.tool_choice = tc;
+        else if (tc && typeof tc === "object" && tc.name && (tc.type === "function" || tc.type === "custom")) {
+          chat.tool_choice = { type: "function", function: { name: tc.name } };
+        }
+      }
+      return { chat, customTools };
+    }
+
+    function responsesUsage(u) {
+      if (!u) return { input_tokens: 0, output_tokens: 0, total_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } };
+      const it = Number(u.prompt_tokens) || 0;
+      const ot = Number(u.completion_tokens) || 0;
+      return {
+        input_tokens: it,
+        output_tokens: ot,
+        total_tokens: Number(u.total_tokens) || (it + ot),
+        input_tokens_details: { cached_tokens: Number(u.prompt_tokens_details && u.prompt_tokens_details.cached_tokens) || 0 },
+        output_tokens_details: { reasoning_tokens: Number(u.completion_tokens_details && u.completion_tokens_details.reasoning_tokens) || 0 }
+      };
+    }
+
+    function buildResponsesObject(id, model, createdAt, status, output, usage, extra) {
+      return Object.assign({
+        id, object: "response", created_at: createdAt, status,
+        error: null, incomplete_details: null, instructions: null, max_output_tokens: null,
+        model, output, parallel_tool_calls: true, previous_response_id: null,
+        reasoning: { effort: null, summary: null }, store: false, temperature: 1,
+        text: { format: { type: "text" } }, tool_choice: "auto", tools: [], top_p: 1,
+        truncation: "disabled", usage: usage ? responsesUsage(usage) : null, user: null, metadata: {}
+      }, extra || {});
+    }
+
+    function chatCompletionToResponse(chat, requestedModel, customTools) {
+      const choice = (chat.choices && chat.choices[0]) || {};
+      const m = choice.message || {};
+      const output = [];
+      let text = "";
+      if (typeof m.content === "string") text = m.content;
+      else if (Array.isArray(m.content)) text = responsesContentToChat(m.content);
+      const tcs = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      if (text || !tcs.length) {
+        output.push({ id: "msg_" + __crypto.randomUUID(), type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text, annotations: [] }] });
+      }
+      for (const tc of tcs) {
+        const fn = tc.function || {};
+        const name = fn.name || "";
+        let args = fn.arguments;
+        if (typeof args !== "string") args = JSON.stringify(args == null ? {} : args);
+        if (customTools && customTools.has(name)) {
+          let inp = args;
+          try {
+            const p = JSON.parse(args);
+            if (p && typeof p.input === "string") inp = p.input;
+            else if (p && p._raw !== undefined) inp = String(p._raw);
+          } catch (e) {}
+          output.push({ id: "ctc_" + __crypto.randomUUID(), type: "custom_tool_call", status: "completed", call_id: tc.id || ("call_" + __crypto.randomUUID()), name, input: inp });
+        } else {
+          output.push({ id: "fc_" + __crypto.randomUUID(), type: "function_call", status: "completed", call_id: tc.id || ("call_" + __crypto.randomUUID()), name, arguments: args });
+        }
+      }
+      return buildResponsesObject("resp_" + __crypto.randomUUID(), chat.model || requestedModel, Math.floor(Date.now() / 1000), "completed", output, chat.usage);
+    }
+
+    function createResponsesStream(res, requestedModel, customTools) {
+      const responseId = "resp_" + __crypto.randomUUID();
+      const createdAt = Math.floor(Date.now() / 1000);
+      const toolItems = new Map();
+      let seq = 0, started = false, finished = false, failed = false, nextOutputIndex = 0;
+      let textItem = null, usage = null, buf = "";
+      const send = (type, payload) => {
+        if (res.writableEnded || res.destroyed) return;
+        const ev = Object.assign({ type }, payload, { sequence_number: seq++ });
+        res.write("event: " + type + "\ndata: " + JSON.stringify(ev) + "\n\n");
+      };
+      const snapshot = (status) => buildResponsesObject(responseId, requestedModel, createdAt, status, [], null);
+      const start = () => {
+        if (started) return;
+        started = true;
+        res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache", "connection": "keep-alive", "x-proxy-model": "freecode/free" });
+        send("response.created", { response: snapshot("in_progress") });
+        send("response.in_progress", { response: snapshot("in_progress") });
+      };
+      const ensureTextItem = () => {
+        if (textItem) return textItem;
+        const it = { id: "msg_" + __crypto.randomUUID(), outputIndex: nextOutputIndex++, text: "" };
+        textItem = it;
+        send("response.output_item.added", { output_index: it.outputIndex, item: { id: it.id, type: "message", status: "in_progress", role: "assistant", content: [] } });
+        send("response.content_part.added", { item_id: it.id, output_index: it.outputIndex, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+        return it;
+      };
+      const ensureToolItem = (tc) => {
+        const idx = (tc && typeof tc.index === "number") ? tc.index : 0;
+        let it = toolItems.get(idx);
+        if (!it) {
+          const name = (tc.function && tc.function.name) || tc.name || "";
+          const isCustom = !!(customTools && customTools.has(name));
+          it = { id: (isCustom ? "ctc_" : "fc_") + __crypto.randomUUID(), outputIndex: nextOutputIndex++, callId: tc.id || ("call_" + __crypto.randomUUID()), name, isCustom, arguments: "" };
+          toolItems.set(idx, it);
+          const item = isCustom
+            ? { id: it.id, type: "custom_tool_call", status: "in_progress", call_id: it.callId, name: it.name, input: "" }
+            : { id: it.id, type: "function_call", status: "in_progress", call_id: it.callId, name: it.name, arguments: "" };
+          send("response.output_item.added", { output_index: it.outputIndex, item });
+        }
+        return it;
+      };
+      const fail = (error) => {
+        if (finished || failed) return;
+        failed = true;
+        if (!started) { try { res.end(); } catch (e) {} return; }
+        const errorObj = { code: (error && error.code) || "upstream_error", message: (error && error.message) || JSON.stringify(error) };
+        send("response.failed", { response: buildResponsesObject(responseId, requestedModel, createdAt, "failed", [], null, { error: errorObj }) });
+        try { res.end(); } catch (e) {}
+      };
+      const finalize = () => {
+        if (finished || failed) return;
+        finished = true;
+        if (!started) start();
+        const outputs = [];
+        if (textItem) {
+          const it = textItem;
+          send("response.output_text.done", { item_id: it.id, output_index: it.outputIndex, content_index: 0, text: it.text });
+          const part = { type: "output_text", text: it.text, annotations: [] };
+          send("response.content_part.done", { item_id: it.id, output_index: it.outputIndex, content_index: 0, part });
+          const item = { id: it.id, type: "message", status: "completed", role: "assistant", content: [part] };
+          outputs[it.outputIndex] = item;
+          send("response.output_item.done", { output_index: it.outputIndex, item });
+        }
+        const sorted = Array.from(toolItems.values()).sort((a, b) => a.outputIndex - b.outputIndex);
+        for (const it of sorted) {
+          if (it.isCustom) {
+            let input = it.arguments;
+            try {
+              const p = JSON.parse(it.arguments);
+              if (p && typeof p.input === "string") input = p.input;
+              else if (p && p._raw !== undefined) input = String(p._raw);
+            } catch (e) {}
+            send("response.custom_tool_call_input.delta", { item_id: it.id, output_index: it.outputIndex, delta: input });
+            send("response.custom_tool_call_input.done", { item_id: it.id, output_index: it.outputIndex, input });
+            const item = { id: it.id, type: "custom_tool_call", status: "completed", call_id: it.callId, name: it.name, input };
+            outputs[it.outputIndex] = item;
+            send("response.output_item.done", { output_index: it.outputIndex, item });
+          } else {
+            send("response.function_call_arguments.done", { item_id: it.id, output_index: it.outputIndex, name: it.name, arguments: it.arguments });
+            const item = { id: it.id, type: "function_call", status: "completed", call_id: it.callId, name: it.name, arguments: it.arguments };
+            outputs[it.outputIndex] = item;
+            send("response.output_item.done", { output_index: it.outputIndex, item });
+          }
+        }
+        const finalResponse = buildResponsesObject(responseId, requestedModel, createdAt, "completed", outputs.filter(Boolean), usage);
+        send("response.completed", { response: finalResponse });
+        if (!res.writableEnded) { try { res.end(); } catch (e) {} }
+      };
+      const handleChunk = (obj) => {
+        if (!obj || typeof obj !== "object") return;
+        if (obj.error) { fail(obj.error); return; }
+        if (obj.usage) usage = obj.usage;
+        const choice = obj.choices && obj.choices[0];
+        if (!choice) return;
+        const d = choice.delta || {};
+        if (typeof d.content === "string" && d.content.length > 0) {
+          const it = ensureTextItem();
+          it.text += d.content;
+          send("response.output_text.delta", { item_id: it.id, output_index: it.outputIndex, content_index: 0, delta: d.content, logprobs: [] });
+        }
+        if (Array.isArray(d.tool_calls)) {
+          for (const tc of d.tool_calls) {
+            const it = ensureToolItem(tc);
+            const args = tc.function && tc.function.arguments;
+            if (typeof args === "string" && args.length) {
+              it.arguments += args;
+              if (!it.isCustom) send("response.function_call_arguments.delta", { item_id: it.id, output_index: it.outputIndex, delta: args });
+            }
+          }
+        }
+      };
+      const feed = (chunk) => {
+        if (finished || failed) return;
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).replace(/\r$/, "");
+          buf = buf.slice(idx + 1);
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          const ds = trimmed.slice(5).trim();
+          if (!ds) continue;
+          if (ds === "[DONE]") { finalize(); return; }
+          let obj = null;
+          try { obj = JSON.parse(ds); } catch (e) { continue; }
+          handleChunk(obj);
+          if (failed || finished) return;
+        }
+      };
+      return { start, feed, finalize, fail, get started() { return started; }, get finished() { return finished; }, get failed() { return failed; } };
+    }
+
+    async function handleResponses(req, res, bodyJson) {
+      let prepared;
+      try { prepared = responsesToChat(bodyJson || {}); }
+      catch (e) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "invalid responses request: " + String(e.message || e), type: "invalid_request_error" } }));
+        return;
+      }
+      const { chat, customTools } = prepared;
+      const model = bodyJson.model || "freecode-free";
+      const wantStream = bodyJson.stream === true;
+      const translator = wantStream ? createResponsesStream(res, model, customTools) : null;
+      const cap = {
+        statusCode: 200, headers: {}, headersSent: false, ended: false, raw: [],
+        writeHead(status, headers) { if (this.headersSent) return this; this.statusCode = status; this.headers = headers || {}; this.headersSent = true; if (translator && status === 200) translator.start(); return this; },
+        write(chunk) { if (this.ended) return false; const s = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk); this.raw.push(s); if (translator && this.statusCode === 200) translator.feed(s); return true; },
+        end(chunk) { if (this.ended) return this; if (chunk != null) { const s = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk); this.raw.push(s); if (translator && this.statusCode === 200) translator.feed(s); } this.ended = true; return this; },
+        text() { return this.raw.join(""); }
+      };
+      try {
+        await handleCompletions(req, cap, chat);
+        if (wantStream) {
+          if (cap.statusCode >= 400) {
+            if (!res.headersSent) { res.writeHead(cap.statusCode, { "content-type": "application/json" }); res.end(cap.text() || JSON.stringify({ error: { message: "upstream error", type: "upstream_error" } })); }
+            else if (!translator.finished && !translator.failed) translator.fail({ message: cap.text().slice(0, 800) });
+          } else if (!translator.finished && !translator.failed) {
+            translator.finalize();
+          }
+          return;
+        }
+        if (cap.statusCode >= 400) {
+          res.writeHead(cap.statusCode, { "content-type": "application/json" });
+          res.end(cap.text() || JSON.stringify({ error: { message: "upstream error", type: "upstream_error" } }));
+          return;
+        }
+        let chatOut = null;
+        try { chatOut = JSON.parse(cap.text()); } catch (e) {}
+        if (!chatOut || !Array.isArray(chatOut.choices)) {
+          res.writeHead(502, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "unparsed chat response", type: "proxy_error" } }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(chatCompletionToResponse(chatOut, model, customTools)));
+      } catch (e) {
+        log("handleResponses error: " + (e && e.stack || e));
+        if (wantStream) {
+          if (translator && !translator.finished && !translator.failed && translator.started) translator.fail({ message: String(e && e.message || e) });
+          else if (!res.headersSent) { res.writeHead(500, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: String(e && e.message || e), type: "proxy_error" } })); }
+        } else if (!res.headersSent) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: String(e && e.message || e), type: "proxy_error" } }));
+        }
+      }
+    }
+
     function handleModels(res) {
       const out = {
         object: "list",
@@ -813,7 +1186,8 @@ try {
           if (req.method === "GET" && (u.pathname === "/v1/models" || u.pathname.endsWith("/models"))) { handleModels(res); return; }
           if (req.method === "GET" && (u.pathname === "/v1/quota" || u.pathname === "/quota")) { handleQuota(res); return; }
           if (req.method === "GET" && u.pathname === "/health") { res.writeHead(200); res.end('{"ok":true}'); return; }
-          if (req.method === "POST" && u.pathname.endsWith("/chat/completions")) {
+          if (req.method === "POST" && (u.pathname.endsWith("/chat/completions") || u.pathname.endsWith("/responses"))) {
+            const isResponses = u.pathname.endsWith("/responses");
             const chunks = [];
             let size = 0;
             req.on("data", c => { size += c.length; if (size < 32 * 1024 * 1024) chunks.push(c); });
@@ -825,7 +1199,8 @@ try {
                 res.end(JSON.stringify({ error: { message: "invalid json" } }));
                 return;
               }
-              handleCompletions(req, res, bodyJson);
+              if (isResponses) handleResponses(req, res, bodyJson);
+              else handleCompletions(req, res, bodyJson);
             });
             return;
           }
@@ -853,6 +1228,14 @@ try {
         log("proxy listening on 127.0.0.1:" + listenPort);
         try { __fs.writeFileSync(RUNTIME_FILE, JSON.stringify({ port: listenPort, pid: process.pid, started_at: new Date().toISOString(), freecode_version: FC_VERSION, engine_version: ENGINE_VERSION })); } catch (e3) {}
       });
+    }
+
+    // 供离线单元测试使用（正常运行时不会设置该标记）
+    if (typeof globalThis !== "undefined" && globalThis.__FREECODE_PROXY_TEST__) {
+      globalThis.__freecodeProxyInternals = {
+        responsesToChat, responsesContentToChat, responsesToolToChatFunction,
+        responsesUsage, chatCompletionToResponse, createResponsesStream, handleResponses
+      };
     }
 
     // 延迟启动（等 app ready，safeStorage 可用）

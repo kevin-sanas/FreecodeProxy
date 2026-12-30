@@ -1,6 +1,6 @@
 # FreeCode Proxy
 
-> 把 **freecode 桌面版**每天免费的 DeepSeek 4.1 Flash 额度，变成你电脑上的 **OpenAI 兼容 API**，供 WorkBuddy、Trae CN、DeepSeek Harness 等客户端使用。
+> 把 **freecode 桌面版**每天免费的 DeepSeek 4.1 Flash 额度，变成你电脑上的 **OpenAI 兼容 API**，供 WorkBuddy、Trae CN、DeepSeek Harness、Codex、Grok Build 等客户端使用。
 
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 ![python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
@@ -12,10 +12,12 @@
 
 ## ✨ 它能做什么
 
-- **本地 OpenAI 接口**：`/v1/models`、`/v1/chat/completions`（流式 SSE、非流式、图片、`reasoning_content`）、`/v1/quota`
+- **本地 OpenAI 接口**：`/v1/models`、`/v1/chat/completions`、`/v1/responses`（OpenAI Responses API，Codex 用）、`/v1/quota`
+- **Chat Completions**：流式 SSE、非流式、图片、`reasoning_content`
+- **Responses API**（1.2.0 新增）：非流式 + SSE 流式（`response.created` / `output_text.delta` / `function_call_arguments.delta` / `response.completed` 等事件）、`instructions`、function 工具与 Codex 的 custom（自由文本）工具调用及回程
 - **支持工具调用**：`tools` / `tool_choice` / `tool_calls` / `tool_result` 全链路映射，可直接在客户端里改代码
 - **控制面板**：查看免费额度（百分比、重置时间、tokens、并发槽）、启动 freecode、一键复制接入参数、安装/修复/卸载补丁
-- **自动接入**：WorkBuddy、DeepSeek Harness 自动配置；Trae CN 手动添加一次
+- **自动接入**：WorkBuddy、DeepSeek Harness 自动配置；Codex、Grok Build 提供一键配置/还原脚本；Trae CN 手动添加一次
 - **每人独立配置**：自动检测你的 freecode 目录/版本，随机生成 API Key 和端口，仓库里不含任何个人数据
 - **干净可还原**：补丁只改 freecode 的 asar 和 fuses，卸载时从备份恢复原版
 
@@ -50,6 +52,8 @@
 | **WorkBuddy** | 安装时已自动配置 | 模型列表 → `FreeCode DeepSeek 4.1 Flash (free)` |
 | **DeepSeek Harness** | 安装时已自动配置；重启一次 DSH 或等热重载 | 模型选择 → `FreeCode Proxy → freecode-free` |
 | **Trae CN** | 在 Trae 设置里手动添加一次（见下） | 选刚添加的自定义模型 |
+| **Codex** | 运行 `python integrations.py codex`（写入 `~/.codex/config.toml`，使用 `/v1/responses`） | 默认模型变为 `freecode-free` |
+| **Grok Build** | 运行 `python integrations.py grokbuild`（写入 BYOK），再在应用设置里启用并勾选模型 | 勾选本次启用的 BYOK 模型 |
 
 **通用接入参数**（任何支持 OpenAI 兼容 / 自定义 Base URL 的客户端都行）：
 
@@ -72,6 +76,51 @@
 4. 保存后在 Trae 的模型下拉里选它
 
 > DSH 若原本已有其它 provider（`providers` 不是空字典），安装脚本会跳过并提示，按 `integrations.py` 里的 `DSH_PROVIDER_BLOCK` 手动合并即可。
+
+### Codex 接入（Responses API）
+
+Codex 的 `wire_api` 使用 `responses`，对应本代理新增的 `POST /v1/responses`。一条命令写入（会先备份到 `backup/integrations/`，并记录原有默认模型/提供商）：
+
+```powershell
+python integrations.py codex
+```
+
+等价的手动配置（`~/.codex/config.toml`，顶层键必须放在第一个 `[table]` 之前；Key 换成面板里的本机 Key）：
+
+```toml
+model = "freecode-free"
+model_provider = "freecode-proxy"
+
+[model_providers.freecode-proxy]
+name = "FreeCode Proxy"
+base_url = "http://127.0.0.1:5218/v1"
+wire_api = "responses"
+http_headers = { "Authorization" = "Bearer <你的本机 api_key>" }
+```
+
+配置后重启 Codex。模型名在代理层被忽略并统一转发到 `freecode/free`，所以填 `freecode-free` 即可。还原：
+
+```powershell
+python integrations.py codex-remove
+```
+
+### Grok Build 接入（BYOK，Chat Completions）
+
+本机的 Grok Build 是 Cursor 分支，BYOK 配置位于 `~/.grok/build-desktop/byok.json`，开启后请求 `${openAIBaseUrl}/chat/completions`，与现有 Chat Completions 链路完全兼容。一条命令写入：
+
+```powershell
+python integrations.py grokbuild
+```
+
+它会备份原值，并写入 `openAIKey`（本机 Key）、`openAIBaseUrl`（`http://127.0.0.1:5218/v1`）、`useOpenAIKey: true`，其余字段不变。之后还需在 Grok Build 的模型/设置界面里启用 BYOK（OpenAI Key）并勾选要使用的模型，然后重启应用——这一步由客户端界面控制，脚本不改动。还原：
+
+```powershell
+python integrations.py grokbuild-remove
+```
+
+### Antigravity 说明
+
+本机安装的 Antigravity 2.37.0（Google 的 Electron IDE + `language_server.exe`）没有面向用户的“自定义 OpenAI 兼容 Base URL / BYOK Provider”设置，模型请求与它的账号和后端绑定。因此仅靠修改本反向代理无法让 Antigravity 直接接入；本版本不提供 Antigravity 的配置脚本，也不修改其安装文件。若后续版本开放自定义 Provider，按通用 Base URL / Key / 模型名填写即可。
 
 ## 🖥️ 控制面板
 
@@ -97,12 +146,16 @@ python install.py
 
 `install.py` 会：检测 freecode 目录和版本 → 生成 `config.json`（端口、随机 Key）→ 备份原版文件到 `backup/` → 注入 hook 并 patch fuses → 自动配置 WorkBuddy / DSH → 创建「FreeCode Proxy」桌面快捷方式。
 
-自检（需 freecode 已启动）：
+自检（需 freecode 已启动，且已重新打入当前 `freecode_proxy.js`）：
 
 ```powershell
 python test_client.py    # /v1/models + 非流式 + 流式
 python test_tools.py     # 工具调用（非流式 / 流式 / tool_result 回传）
+python test_responses_client.py  # /v1/responses 非流式、流式、工具调用
+node test_responses_adapter.js   # 离线：Responses 请求/响应/流式事件转换单元测试
 ```
+
+> **让改动生效**：反代代码运行在 freecode 主进程里（`freecode_proxy.js` 被注入 `app.asar`）。更新源码后，需要先完全退出 freecode，再在控制面板点「安装 / 修复补丁」或重新运行 `python install.py`，新 hook 才会被注入并随 freecode 启动；仅修改源码不会热更新正在运行的进程。
 
 ## ❓ 常见问题
 
@@ -135,6 +188,7 @@ python test_tools.py     # 工具调用（非流式 / 流式 / tool_result 回�
 | `proxy_config.py` | 共享配置（`config.json` / `logs/runtime.json`） |
 | `quota.py` / `quota_gui.py` | 命令行额度 / 轻量悬浮窗 |
 | `test_client.py` / `test_tools.py` | 冒烟测试 / 工具调用测试 |
+| `test_responses_client.py` / `test_responses_adapter.js` | Responses API 在线冒烟测试 / 离线转换单元测试 |
 | `packaging/installer_gui.py` | `FreeCodeProxy-Setup.exe` 安装程序源码 |
 | `version.json` | 当前版本号与更新说明，控制面板「检查更新」读取它 |
 | `docs/TECH_BREAKTHROUGH.md` | 简要说明：如何逆向 freecode、补丁怎么注入、上游协议要点与如何做新补丁 |
@@ -157,7 +211,9 @@ logs/                  运行日志、runtime.json
 ## ⚠️ 已知限制
 
 - 仅支持 Windows x64 + 官方 Windows 版 freecode（当前适配 `0.1.0-rc.2044`）
-- 只支持 Chat Completions（`*/chat/completions`）与 `*/models`；不支持 `/responses`、`/embeddings`
+- 支持 Chat Completions（`*/chat/completions`）、Responses（`*/responses`）与 `*/models`；不支持 `/embeddings`
+- Responses 仅覆盖 Codex 需要的子集：`instructions`、`input`（message / function_call / custom_tool_call / function_call_output / custom_tool_call_output）、`tools`（function 与 custom）、`tool_choice`、`max_output_tokens`、`temperature`/`top_p`、流式与非流式。`reasoning` 条目不回传；内置宿主工具（`web_search`、`file_search`、`computer_use` 等）、`previous_response_id` / `store` 会话存储、`responses/{id}` 查询/取消未实现；`custom` 工具在内部被压成单字符串参数 `input` 的函数再还原
+- 上游模型固定为 `freecode/free`（DeepSeek 4.1 Flash），不是真正的 Codex/Grok/Antigravity 模型；图片输入、工具调用受上游免费额度与并发槽限制
 - 上游实际模型固定为 `freecode/free`；Anthropic 特有参数（`cache_control`、`top_k` 等）不做透传
 - 免费额度受官方并发槽与每日上限限制；遇到 busy 稍等几秒重试
 
