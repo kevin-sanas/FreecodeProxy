@@ -25,6 +25,7 @@
 - **Chat Completions**：流式 SSE、非流式、图片、`reasoning_content`
 - **Responses API**（1.2.0 新增）：非流式 + SSE 流式（`response.created` / `output_text.delta` / `function_call_arguments.delta` / `response.completed` 等事件）、`instructions`、function 工具与 Codex 的 custom（自由文本）工具调用及回程
 - **风控防护**（1.3.0 新增）：反代不再独立刷新 freecode 的 refresh token，只借用 App 自己的 access token；推理请求串行排队、限速、全局 429 冷却，默认关闭自动重试
+- **上下文保护**（1.4.0 新增）：估算达到 200k tokens 仅软警告；达到约 400k（2 倍）自动本地裁剪最旧对话至约 180k，不调用模型、不增加上游请求
 - **支持工具调用**：`tools` / `tool_choice` / `tool_calls` / `tool_result` 全链路映射，可直接在客户端里改代码
 - **控制面板**：查看免费额度（百分比、重置时间、tokens、并发槽）、启动 freecode、一键复制接入参数、安装/修复/卸载补丁
 - **自动接入**：WorkBuddy、DeepSeek Harness 自动配置；Codex、Grok Build 提供一键配置/还原脚本；Trae CN 手动添加一次
@@ -171,6 +172,31 @@ python integrations.py grokbuild-remove
 - 反代只做本地保护闸，不能保证 freecode 官方不会限流或风控；遇到官方警告、账号异常或 `device_revoked` 应立即停用反代并通过官方渠道处理。
 - 1.3.0 没有在已拉黑/撤销的账号上做真实恢复验证（本机账号当前仍处于官方登录失败状态）；离线单元测试验证了“无刷新调用、同 token 不续期、401 丢弃旧 token、并发/间隔/RPM/冷却/队列上限”。
 
+## 🧹 上下文保护（v1.4.0）
+
+> 这层保护不会扩展模型窗口。200k 仍是保守的客户端配置；`context_compact_tokens` 是“本地先裁剪再发给上游”的触发线，不是让模型真正接受 400k。WorkBuddy 如果按 200k 配置，通常仍会先由 WorkBuddy 自己压缩；代理侧自动裁剪是防止某些客户端忽略窗口限制或异常堆积上下文时把超大请求发给上游的兜底。
+
+### 规则
+
+- **200k tokens 软警告**：估算达到 `context_soft_tokens`（默认 `200000`）但未达到压缩阈值时，只写本地日志，不修改、不截断对话。
+- **400k tokens 自动裁剪**：估算达到 `context_compact_tokens`（默认 `400000`，约 200k 的 2 倍）时，保留系统/开发者指令、最新完整对话组，从最旧的对话组开始整组丢弃，直到估算降到 `context_target_tokens`（默认 `180000`）附近。
+- **工具调用完整性**：`assistant.tool_calls` 与紧随其后的 `tool` 结果作为同一个组，要么一起保留，要么一起裁掉；不会留下孤立 `tool_result` 或悬空 `tool_call_id`。
+- **不叫模型做摘要**：裁剪完全在本地完成，不发送额外 summarization 请求，不额外消耗额度，也不增加上游请求次数，避免把“压缩上下文”变成新的风控触发源。
+- **裁剪说明**：发生裁剪时会插入一条 system 说明，告知模型较早历史已在本地省略；如果重要细节缺失应请用户重述。
+- **无法安全裁剪时拒绝**：如果最新当前消息或工具结果本身就超过压缩阈值，无法在不丢当前任务的前提下裁剪，返回 `413 context_too_large`，不把超大请求发给上游；此时请新建对话或缩短当前消息。
+- **仅作用于本次上游请求**：裁剪不会改写 WorkBuddy 本地保存的历史；之后每次超阈值请求都会按同一规则重新裁剪。
+
+### 配置（`config.json`，可选）
+
+| 字段 | 默认 | 可调范围 | 说明 |
+|---|---|---|---|
+| `context_soft_tokens` | `200000` | 1000–10000000 | 只记录软警告的阈值，不裁剪 |
+| `context_compact_tokens` | `400000` | 2000–10000000 | 达到后触发自动裁剪；若小于等于目标值会被自动抬高 |
+| `context_target_tokens` | `180000` | 1000–10000000 | 裁剪后希望降到的大致预算 |
+| `context_warn_interval_ms` | `60000` | 0–3600000 | 软警告日志的最小间隔，避免每个请求都刷日志 |
+
+**注意**：token 数是本地启发式估算（ASCII 约 4 字符/token、中文约 1 字符/token，再加 10% 保守余量，并计入系统提示、工具定义和工具结果），不是 freecode 官方 tokenizer 的精确计数；实际边界以官方服务端为准。这是安全兜底，不是提高模型上下文能力的开关。
+
 ## 🖥️ 控制面板
 
 双击桌面 **FreeCode Proxy** 打开：
@@ -203,6 +229,7 @@ python test_tools.py     # 工具调用（非流式 / 流式 / tool_result 回�
 python test_responses_client.py  # /v1/responses 非流式、流式、工具调用
 node test_responses_adapter.js   # 离线：Responses 请求/响应/流式事件转换单元测试
 node test_guard_adapter.js       # 离线：只读 token 借用与并发/限速/冷却防护测试
+node test_context_guard.js       # 离线：上下文估算、软警报、自动裁剪、工具对保留、413 拒绝测试
 ```
 
 > **让改动生效**：反代代码运行在 freecode 主进程里（`freecode_proxy.js` 被注入 `app.asar`）。更新源码后，需要先完全退出 freecode，再在控制面板点「安装 / 修复补丁」或重新运行 `python install.py`，新 hook 才会被注入并随 freecode 启动；仅修改源码不会热更新正在运行的进程。
@@ -240,6 +267,7 @@ node test_guard_adapter.js       # 离线：只读 token 借用与并发/限速/
 | `test_client.py` / `test_tools.py` | 冒烟测试 / 工具调用测试 |
 | `test_responses_client.py` / `test_responses_adapter.js` | Responses API 在线冒烟测试 / 离线转换单元测试 |
 | `test_guard_adapter.js` | 凭证只读借用、并发闸门、最小间隔、RPM、429 冷却、队列上限离线测试 |
+| `test_context_guard.js` | 上下文 token 估算、软警报、2 倍自动裁剪、系统/最新消息/工具对保留、413 保护离线测试 |
 | `packaging/installer_gui.py` | `FreeCodeProxy-Setup.exe` 安装程序源码 |
 | `version.json` | 当前版本号与更新说明，控制面板「检查更新」读取它 |
 | `docs/TECH_BREAKTHROUGH.md` | 简要说明：如何逆向 freecode、补丁怎么注入、上游协议要点与如何做新补丁 |
@@ -268,6 +296,7 @@ logs/                  运行日志、runtime.json
 - 上游实际模型固定为 `freecode/free`；Anthropic 特有参数（`cache_control`、`top_k` 等）不做透传
 - 1.3.0 的凭证借用依赖 freecode App 在启动/使用过程中自己发起带 DPoP token 的 API 请求；若 App 长时间空闲且 token 过期，反代会返回 `503 token_unavailable`，需打开/操作或重启 App，反代不会代替 App 刷新
 - 这些防护只降低客户端侧触发限流/重放检测的风险，不改变 freecode 官方额度、并发和账号策略，也不保证账号不被官方风控
+- 1.4.0 上下文裁剪是本地确定性旧历史裁剪，不是语义摘要；极长历史被裁剪后模型可能丢失早期细节，需要用户补充。估算值不是官方 tokenizer 的精确计数，默认只在约 400k 估算值才触发，不保证与上游实际拒绝点完全一致
 - 免费额度受官方并发槽与每日上限限制；遇到 busy 稍等几秒重试
 
 ## 📄 License

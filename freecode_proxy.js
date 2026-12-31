@@ -30,7 +30,7 @@ try {
     const FC_VERSION = USER_CONFIG.freecode_version || "0.1.0-rc.2044";
     const ENGINE_VERSION = USER_CONFIG.engine_version || "2.5.1";
 
-    const HOOK_VERSION = "1.3.0";
+    const HOOK_VERSION = "1.4.0";
     function log(msg) {
       try { __fs.appendFileSync(LOG_FILE, new Date().toISOString() + " " + msg + "\n"); } catch (e) {}
     }
@@ -233,6 +233,16 @@ try {
       retryAfterBufferMs: __cfgInt("retry_after_buffer_ms", 2000, 0, 120000),
       max429Retries: __cfgInt("max_429_retries", 0, 0, 3)
     };
+    const CONTEXT = {
+      softTokens: __cfgInt("context_soft_tokens", 200000, 1000, 10000000),
+      compactTokens: __cfgInt("context_compact_tokens", 400000, 2000, 10000000),
+      targetTokens: __cfgInt("context_target_tokens", 180000, 1000, 10000000),
+      warnIntervalMs: __cfgInt("context_warn_interval_ms", 60000, 0, 3600000)
+    };
+    if (CONTEXT.compactTokens <= CONTEXT.targetTokens) CONTEXT.compactTokens = Math.min(10000000, CONTEXT.targetTokens * 2);
+    if (CONTEXT.targetTokens > CONTEXT.compactTokens) CONTEXT.targetTokens = CONTEXT.compactTokens;
+    if (CONTEXT.softTokens > CONTEXT.compactTokens) CONTEXT.softTokens = CONTEXT.compactTokens;
+    const contextGuardState = { lastWarnAt: 0, softWarnings: 0, compactCount: 0, lastDroppedUnits: 0 };
     const guardState = {
       active: 0, queue: [], starts: [], nextDispatchAt: 0, cooldownUntil: 0,
       pumping: false, totalQueued: 0, totalDispatched: 0, throttled: 0,
@@ -241,6 +251,8 @@ try {
     log("guard policy inflight=" + GUARD.maxConcurrent + " minIntervalMs=" + GUARD.minIntervalMs +
       " maxRpm=" + GUARD.maxRpm + " queue=" + GUARD.maxQueue + " max429Retries=" + GUARD.max429Retries +
       " tokenRefresh=disabled");
+    log("context policy softTokens=" + CONTEXT.softTokens + " compactTokens=" + CONTEXT.compactTokens +
+      " targetTokens=" + CONTEXT.targetTokens + " mode=local-trim-no-extra-model-request");
 
     function noteRateLimitCooldown(retryAfterSec, reason) {
       const sec = Math.max(1, Math.min(3600, Number(retryAfterSec) || 40));
@@ -315,6 +327,110 @@ try {
         if (guardState.queue.length > 1) log("guard: queued depth=" + guardState.queue.length + " active=" + guardState.active);
         __pumpGuard();
       });
+    }
+
+    // ---------------- 上下文保护（防护层 5：200k 软警报 / 2 倍自动裁剪） ----------------
+    // 仅本地估算并裁剪旧对话，不调用模型生成摘要，因此不产生额外上游请求或额度消耗。
+    // 系统/开发者指令、最新任务以及成对的 assistant tool_calls + tool 结果始终保留。
+    function estimateTokensFromString(value) {
+      const s = typeof value === "string" ? value : JSON.stringify(value == null ? "" : value);
+      let ascii = 0, nonAscii = 0;
+      for (let i = 0; i < s.length; i++) {
+        if (s.charCodeAt(i) < 128) ascii++; else nonAscii++;
+      }
+      // ASCII 约 4 字符/token；中文等非 ASCII 约 1 字符/token；再留 10% 保守余量
+      return Math.ceil((ascii / 4 + nonAscii) * 1.1);
+    }
+
+    function estimateChatTokens(bodyJson) {
+      try { return estimateTokensFromString(JSON.stringify(bodyJson || {})); } catch (e) { return 0; }
+    }
+
+    function groupMessagesForCompaction(messages) {
+      const systemMessages = [], units = [];
+      for (let i = 0; i < messages.length; i++) {
+        const m = messages[i];
+        if (!m) continue;
+        if (m.role === "system" || m.role === "developer") { systemMessages.push(m); continue; }
+        if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+          const g = [m];
+          let j = i + 1;
+          while (j < messages.length && messages[j] && messages[j].role === "tool") { g.push(messages[j]); j++; }
+          units.push(g); i = j - 1; continue;
+        }
+        if (m.role === "tool") {
+          // 兼容异常输入：孤立的 tool 结果只并入相邻工具组，绝不把 assistant tool_call 单独丢掉
+          const prev = units.length ? units[units.length - 1] : null;
+          const tail = prev && prev.length ? prev[prev.length - 1] : null;
+          if (tail && (tail.role === "tool" || (tail.role === "assistant" && Array.isArray(tail.tool_calls)))) prev.push(m);
+          else units.push([m]);
+          continue;
+        }
+        units.push([m]);
+      }
+      return { systemMessages, units };
+    }
+
+    function compactContextIfNeeded(bodyJson) {
+      try {
+        if (!bodyJson || !Array.isArray(bodyJson.messages) || !bodyJson.messages.length) return bodyJson;
+        const before = estimateChatTokens(bodyJson);
+        if (before < CONTEXT.compactTokens) {
+          if (before >= CONTEXT.softTokens && Date.now() - contextGuardState.lastWarnAt >= CONTEXT.warnIntervalMs) {
+            contextGuardState.lastWarnAt = Date.now();
+            contextGuardState.softWarnings++;
+            log("context guard warning: estimated tokens~" + before + " >= soft limit " + CONTEXT.softTokens +
+              " (no trimming; compaction threshold=" + CONTEXT.compactTokens + ")");
+          }
+          return bodyJson;
+        }
+        const { systemMessages, units } = groupMessagesForCompaction(bodyJson.messages);
+        const baseBody = Object.assign({}, bodyJson, { messages: [] });
+        const fixedTokens = estimateChatTokens(baseBody);
+        const systemTokens = estimateTokensFromString(systemMessages || []);
+        const note = {
+          role: "system",
+          content: "[FreeCode Proxy context guard] Older conversation messages were omitted locally to keep this request within the safe context limit. Continue with the remaining messages. If an important earlier detail is missing, ask the user to restate it."
+        };
+        const noteTokens = estimateTokensFromString(note);
+        const budget = Math.max(0, CONTEXT.targetTokens - fixedTokens - systemTokens - noteTokens);
+        const unitTokens = units.map((u) => estimateTokensFromString(u));
+        let used = 0, start = units.length;
+        for (let i = units.length - 1; i >= 0; i--) {
+          const t = unitTokens[i];
+          if (start < units.length && used + t > budget) break;
+          if (start === units.length && t > budget) { start = i; used = t; break; }
+          used += t;
+          start = i;
+        }
+        const droppedUnits = start;
+        if (droppedUnits === 0) {
+          const err = new Error("context exceeds safe limit and no older complete turn can be trimmed; start a new conversation or shorten the current message");
+          err.code = "context_too_large";
+          err.statusCode = 413;
+          throw err;
+        }
+        const keptUnits = units.slice(start);
+        const newMessages = [...systemMessages, note];
+        for (const g of keptUnits) for (const m of g) newMessages.push(m);
+        const candidate = Object.assign({}, bodyJson, { messages: newMessages });
+        const after = estimateChatTokens(candidate);
+        if (after >= CONTEXT.compactTokens) {
+          const err = new Error("context still exceeds safe limit after local trimming; start a new conversation or shorten the current message");
+          err.code = "context_too_large";
+          err.statusCode = 413;
+          throw err;
+        }
+        contextGuardState.compactCount++;
+        contextGuardState.lastDroppedUnits = droppedUnits;
+        log("context guard compacted: estBefore~" + before + " estAfter~" + after +
+          " keptMessages=" + newMessages.length + " droppedUnits=" + droppedUnits + " (local heuristic, no summary request)");
+        return candidate;
+      } catch (e) {
+        if (e && e.code === "context_too_large") throw e;
+        log("context guard error: " + (e && e.message || e));
+        throw e;
+      }
     }
 
     // ---------------- OpenAI → Anthropic 转换 ----------------
@@ -523,6 +639,7 @@ try {
     async function handleCompletionsInner(req, res, bodyJson) {
       let accountTurn = null;
       try {
+        bodyJson = compactContextIfNeeded(bodyJson);
         const at = await getAccessToken();
         await ensureHeaders();
         const jwk = tokenState.cred.dpopPrivateJwk;
@@ -1381,7 +1498,9 @@ try {
         responsesToChat, responsesContentToChat, responsesToolToChatFunction,
         responsesUsage, chatCompletionToResponse, createResponsesStream, handleResponses,
         tokenState, acceptAppAccessToken, invalidateAccessToken, jwtExpiryMs, getAccessToken, captureHeaders,
-        GUARD, guardState, runGuardedInference, noteRateLimitCooldown, readCredential, dpopProof
+        GUARD, guardState, runGuardedInference, noteRateLimitCooldown, readCredential, dpopProof,
+        CONTEXT, contextGuardState, estimateTokensFromString, estimateChatTokens,
+        groupMessagesForCompaction, compactContextIfNeeded
       };
     }
 
