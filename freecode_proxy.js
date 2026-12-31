@@ -30,7 +30,7 @@ try {
     const FC_VERSION = USER_CONFIG.freecode_version || "0.1.0-rc.2044";
     const ENGINE_VERSION = USER_CONFIG.engine_version || "2.5.1";
 
-    const HOOK_VERSION = "1.2.0";
+    const HOOK_VERSION = "1.3.0";
     function log(msg) {
       try { __fs.appendFileSync(LOG_FILE, new Date().toISOString() + " " + msg + "\n"); } catch (e) {}
     }
@@ -56,20 +56,6 @@ try {
       }
     }
 
-    function writeCredential(cred) {
-      try {
-        const payload = "fcv3:" + JSON.stringify({ refreshToken: cred.refreshToken, dpopPrivateJwk: cred.dpopPrivateJwk });
-        const enc = electron.safeStorage.encryptString(payload);
-        const raw = JSON.parse(__fs.readFileSync(CRED_FILE, "utf8"));
-        raw.protectedSessionToken = enc.toString("base64");
-        __fs.writeFileSync(CRED_FILE, JSON.stringify(raw));
-        return true;
-      } catch (e) {
-        log("writeCredential failed: " + (e.stack || e));
-        return false;
-      }
-    }
-
     // ---------------- DPoP ----------------
     function b64url(buf) { return Buffer.from(buf).toString("base64url"); }
 
@@ -89,68 +75,88 @@ try {
       return si + "." + b64url(sig);
     }
 
-    // ---------------- Token 管理 ----------------
-    const tokenState = { cred: null, accessToken: null, expiresAtMs: 0, refreshing: null };
+    // ---------------- Token 管理（防护层 1：只读令牌，绝不独立刷新） ----------------
+    // freecode 的 refresh token 是一次性轮换的。如果反代自己和 App 各自刷新，会让
+    // 同一个 refresh token 被提交两次，触发服务端重放检测并撤销设备。
+    // 因此 hook 不再调用 /oauth2/token，也不写 session.json；只从 App 自己的
+    // 出站请求头里借用 access token（仅保存在内存），过期后等待 App 自己刷新。
+    const tokenState = {
+      cred: null, refreshToken: null, dpopPrivateJwk: null,
+      appAccessToken: null, accessToken: null, expiresAtMs: 0, capturedAtMs: 0,
+      tokenCaptures: 0, tokenMisses: 0, invalidatedTokens: new Set()
+    };
 
-    async function refreshToken(force) {
-      if (tokenState.refreshing) return tokenState.refreshing;
-      tokenState.refreshing = (async () => {
-        try {
-          // 每次刷新前重读文件（app 可能已轮换）
-          const fresh = readCredential();
-          if (!fresh) throw new Error("no credential");
-          const jwk = fresh.dpopPrivateJwk;
-          const url = AUTH_ORIGIN + "/api/auth/oauth2/token";
-          const body = new URLSearchParams({
-            grant_type: "refresh_token",
-            refresh_token: fresh.refreshToken,
-            client_id: "freecode-cli"
-          }).toString();
-          const res = await fetch(url, {
-            method: "POST",
-            headers: {
-              "accept": "application/json",
-              "content-type": "application/x-www-form-urlencoded",
-              "dpop": dpopProof(jwk, "POST", url),
-              "user-agent": `FreeCode/${FC_VERSION}`,
-              "x-freecode-version": FC_VERSION,
-              "x-freecode-platform": "win32",
-              "x-freecode-device-label": "Freecode desktop"
-            },
-            body
-          });
-          const data = await res.json().catch(() => null);
-          if (!res.ok || !data || !data.access_token) {
-            log("refresh failed: " + res.status + " " + JSON.stringify(data).slice(0, 200));
-            throw new Error("refresh failed " + res.status);
-          }
-          tokenState.cred = {
-            refreshToken: data.refresh_token || fresh.refreshToken,
-            dpopPrivateJwk: jwk
-          };
-          tokenState.accessToken = data.access_token;
-          tokenState.expiresAtMs = Date.now() + (Number(data.expires_in) || 3600) * 1000 - 120000;
-          if (data.refresh_token && data.refresh_token !== fresh.refreshToken) {
-            writeCredential(tokenState.cred);
-          }
-          log("token refreshed, expires_in=" + data.expires_in);
-          return tokenState.accessToken;
-        } finally {
-          tokenState.refreshing = null;
+    function jwtExpiryMs(token) {
+      try {
+        const parts = String(token).split(".");
+        if (parts.length !== 3) return 0;
+        const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+        const exp = Number(payload && payload.exp);
+        return Number.isFinite(exp) && exp > 0 ? exp * 1000 : 0;
+      } catch (e) { return 0; }
+    }
+
+    function acceptAppAccessToken(token) {
+      if (typeof token !== "string" || token.length < 20) return false;
+      if (token === tokenState.appAccessToken) return false; // 自己的重发不续期
+      if (tokenState.invalidatedTokens.has(token)) return false; // 已被上游 401 拒绝的旧令牌不得回流
+      const now = Date.now();
+      const jwtExp = jwtExpiryMs(token);
+      tokenState.appAccessToken = token;
+      tokenState.accessToken = token;
+      tokenState.capturedAtMs = now;
+      // 日志观察到 access token 有效期约 3600s；不知道签发时间时只信任 55 分钟，
+      // 若上游提前返回 401，invalidateAccessToken() 会立即丢弃并等待 App 新令牌。
+      tokenState.expiresAtMs = jwtExp ? Math.max(0, jwtExp - 60000) : (now + 55 * 60 * 1000);
+      tokenState.tokenCaptures++;
+      return true;
+    }
+
+    function invalidateAccessToken() {
+      if (tokenState.appAccessToken) {
+        tokenState.invalidatedTokens.add(tokenState.appAccessToken);
+        if (tokenState.invalidatedTokens.size > 8) {
+          const first = tokenState.invalidatedTokens.values().next().value;
+          tokenState.invalidatedTokens.delete(first);
         }
-      })();
-      return tokenState.refreshing;
+      }
+      tokenState.accessToken = null;
+      tokenState.appAccessToken = null;
+      tokenState.expiresAtMs = 0;
+      tokenState.capturedAtMs = 0;
+    }
+
+    function ensureSigningKey() {
+      if (tokenState.cred && tokenState.cred.dpopPrivateJwk) return tokenState.cred;
+      const fresh = readCredential();
+      if (!fresh || !fresh.dpopPrivateJwk) {
+        const err = new Error("freecode DPoP signing key unavailable; open freecode app and sign in");
+        err.code = "signing_key_unavailable";
+        err.statusCode = 503;
+        throw err;
+      }
+      // 只保留公开用于 DPoP 签名的私钥材料；不把 refreshToken 留在 tokenState 中
+      tokenState.cred = { dpopPrivateJwk: fresh.dpopPrivateJwk };
+      tokenState.dpopPrivateJwk = fresh.dpopPrivateJwk;
+      return tokenState.cred;
     }
 
     async function getAccessToken() {
-      if (!tokenState.cred) {
-        tokenState.cred = readCredential();
-        if (!tokenState.cred) throw new Error("credential unavailable");
+      ensureSigningKey();
+      const now = Date.now();
+      if (tokenState.accessToken && now < tokenState.expiresAtMs) return tokenState.accessToken;
+      // 给 App 的启动/刷新请求一点时间自动出现；最多等 6 秒，不主动请求认证接口
+      const waitMs = Math.max(0, Math.min(10000, Number(USER_CONFIG.token_wait_ms) || 6000));
+      const deadline = Date.now() + waitMs;
+      while (Date.now() < deadline) {
+        if (tokenState.accessToken && Date.now() < tokenState.expiresAtMs) return tokenState.accessToken;
+        await __sleep(100);
       }
-      if (!tokenState.accessToken || Date.now() >= tokenState.expiresAtMs) {
-        await refreshToken();
-      }
-      return tokenState.accessToken;
+      tokenState.tokenMisses++;
+      const err = new Error("freecode access token unavailable; open/use freecode app so it refreshes its own session");
+      err.code = "token_unavailable";
+      err.statusCode = 503;
+      throw err;
     }
 
     function __sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -182,10 +188,17 @@ try {
         for (const k of ["x-freecode-machine-identity", "x-freecode-installation"]) {
           if (flat[k] && HEADERS_TEMPLATE[k] !== flat[k]) { HEADERS_TEMPLATE[k] = flat[k]; changed = true; }
         }
+        // 只捕获 App 发出的 DPoP access token，仅保存在内存，不写盘、不写日志。
+        // 不监听 /oauth2/token 响应；只在别的请求带着新 token 时切换，天然避免重复刷新。
+        const authz = flat["authorization"] || flat["Authorization"] || "";
+        if (typeof authz === "string") {
+          const m = /^DPoP\s+(\S+)$/i.exec(authz.trim());
+          if (m) acceptAppAccessToken(m[1]);
+        }
         if (changed) { saveHeadersTemplate(); log("captured machine headers from app traffic"); }
       } catch (e) {}
     }
-    // 监听主进程 undici 出站请求，自动学习 x-freecode-machine-identity / x-freecode-installation
+    // 监听主进程 undici 出站请求，学习机器头并只读捕获 App 的 access token
     try {
       if (!globalThis.__freecodeProxyDiagSub) {
         globalThis.__freecodeProxyDiagSub = true;
@@ -202,6 +215,107 @@ try {
         }
       }
     } catch (e) {}
+
+    // ---------------- 推理请求防护（委托方限流 / 并发闸门 / 全局冷却） ----------------
+    // 这些是本地保护闸，不绕过也不改变 freecode 官方限流；宁可让客户端稍等，
+    // 也不把突发流量、自动重试风暴或并发刷新打到上游。
+    function __cfgInt(key, def, min, max) {
+      const v = Number(USER_CONFIG[key]);
+      if (!Number.isFinite(v)) return def;
+      return Math.max(min, Math.min(max, Math.floor(v)));
+    }
+    const GUARD = {
+      maxConcurrent: __cfgInt("max_concurrent_requests", 1, 1, 8),
+      minIntervalMs: __cfgInt("min_request_interval_ms", 1200, 0, 60000),
+      maxRpm: __cfgInt("max_requests_per_minute", 30, 0, 600),
+      rateWindowMs: __cfgInt("rate_window_ms", 60000, 1000, 3600000),
+      maxQueue: __cfgInt("max_queue_length", 8, 1, 100),
+      retryAfterBufferMs: __cfgInt("retry_after_buffer_ms", 2000, 0, 120000),
+      max429Retries: __cfgInt("max_429_retries", 0, 0, 3)
+    };
+    const guardState = {
+      active: 0, queue: [], starts: [], nextDispatchAt: 0, cooldownUntil: 0,
+      pumping: false, totalQueued: 0, totalDispatched: 0, throttled: 0,
+      cooldownCount: 0, lastThrottleLogAt: 0
+    };
+    log("guard policy inflight=" + GUARD.maxConcurrent + " minIntervalMs=" + GUARD.minIntervalMs +
+      " maxRpm=" + GUARD.maxRpm + " queue=" + GUARD.maxQueue + " max429Retries=" + GUARD.max429Retries +
+      " tokenRefresh=disabled");
+
+    function noteRateLimitCooldown(retryAfterSec, reason) {
+      const sec = Math.max(1, Math.min(3600, Number(retryAfterSec) || 40));
+      const until = Date.now() + sec * 1000 + GUARD.retryAfterBufferMs;
+      if (until > guardState.cooldownUntil) {
+        guardState.cooldownUntil = until;
+        guardState.cooldownCount++;
+        log("guard: upstream cooldown " + sec + "s" + (reason ? " reason=" + reason : ""));
+      }
+    }
+
+    function __pumpGuard() {
+      if (guardState.pumping) return;
+      guardState.pumping = true;
+      (async () => {
+        try {
+          while (guardState.queue.length) {
+            const now = Date.now();
+            const waitCooldown = guardState.cooldownUntil - now;
+            const waitInterval = guardState.nextDispatchAt - now;
+            const wait = Math.max(0, waitCooldown, waitInterval);
+            if (wait > 0) {
+              await __sleep(Math.min(wait, 500));
+              continue;
+            }
+            if (guardState.active >= GUARD.maxConcurrent) break;
+            if (GUARD.maxRpm > 0) {
+              const cutoff = Date.now() - GUARD.rateWindowMs;
+              while (guardState.starts.length && guardState.starts[0] <= cutoff) guardState.starts.shift();
+              if (guardState.starts.length >= GUARD.maxRpm) {
+                const rpmWait = Math.max(100, guardState.starts[0] + GUARD.rateWindowMs - Date.now());
+                guardState.throttled++;
+                if (Date.now() - guardState.lastThrottleLogAt > 5000) {
+                  guardState.lastThrottleLogAt = Date.now();
+                  log("guard: local rate window full, next request waits about " + rpmWait + "ms");
+                }
+                await __sleep(Math.min(rpmWait, 500));
+                continue;
+              }
+            }
+            const job = guardState.queue.shift();
+            const dispatchAt = Date.now();
+            guardState.starts.push(dispatchAt);
+            guardState.nextDispatchAt = dispatchAt + GUARD.minIntervalMs;
+            guardState.active++;
+            guardState.totalDispatched++;
+            Promise.resolve().then(() => job.task()).then(job.resolve, job.reject).finally(() => {
+              guardState.active = Math.max(0, guardState.active - 1);
+              __pumpGuard();
+            });
+          }
+        } catch (e) {
+          log("guard pump error: " + (e && e.message || e));
+        } finally {
+          guardState.pumping = false;
+          if (guardState.queue.length && guardState.active < GUARD.maxConcurrent) __pumpGuard();
+        }
+      })();
+    }
+
+    function runGuardedInference(task) {
+      return new Promise((resolve, reject) => {
+        if (guardState.queue.length >= GUARD.maxQueue) {
+          const err = new Error("proxy guard: inference queue is full; retry later");
+          err.code = "proxy_queue_full";
+          err.statusCode = 429;
+          reject(err);
+          return;
+        }
+        guardState.totalQueued++;
+        guardState.queue.push({ task, resolve, reject });
+        if (guardState.queue.length > 1) log("guard: queued depth=" + guardState.queue.length + " active=" + guardState.active);
+        __pumpGuard();
+      });
+    }
 
     // ---------------- OpenAI → Anthropic 转换 ----------------
     function contentToBlocks(content) {
@@ -394,6 +508,19 @@ try {
 
     // ---------------- 推理转发 ----------------
     async function handleCompletions(req, res, bodyJson) {
+      try {
+        return await runGuardedInference(() => handleCompletionsInner(req, res, bodyJson));
+      } catch (e) {
+        if (e && e.code === "proxy_queue_full" && !res.headersSent) {
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "5" });
+          res.end(JSON.stringify({ error: { message: e.message, type: "proxy_guard", code: e.code } }));
+          return;
+        }
+        throw e;
+      }
+    }
+
+    async function handleCompletionsInner(req, res, bodyJson) {
       let accountTurn = null;
       try {
         const at = await getAccessToken();
@@ -476,11 +603,12 @@ try {
 
         let upstream = await fetch(url, { method: "POST", headers, body: finalBody });
         let httpRetries = 0;
-        while (!upstream.ok && upstream.status === 429 && httpRetries < 2) {
+        while (!upstream.ok && upstream.status === 429 && httpRetries < GUARD.max429Retries) {
           const ra = Number(upstream.headers.get("retry-after")) || 40;
           const t429 = await upstream.text().catch(() => "");
           log("upstream 429 (http): " + t429.slice(0, 300) + " -> wait " + ra + "s");
-          await new Promise((r) => setTimeout(r, ra * 1000 + 1500));
+          noteRateLimitCooldown(ra, "http_429");
+          await new Promise((r) => setTimeout(r, ra * 1000 + GUARD.retryAfterBufferMs));
           httpRetries++;
           upstream = await resendUpstream();
         }
@@ -488,6 +616,14 @@ try {
         if (!upstream.ok) {
           const errText = await upstream.text().catch(() => "");
           log("upstream error: " + upstream.status + " " + errText.slice(0, 1200));
+          if (upstream.status === 429) {
+            const ra = Number(upstream.headers.get("retry-after")) || 40;
+            noteRateLimitCooldown(ra, "http_final_429");
+          }
+          if (upstream.status === 401) {
+            invalidateAccessToken();
+            log("guard: upstream 401, discarded captured access token; waiting for app to refresh its own session");
+          }
           saveLastRequest(errText);
           res.writeHead(upstream.status, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: { message: "freecode upstream " + upstream.status + ": " + errText.slice(0, 400), type: "upstream_error", code: upstream.status } }));
@@ -604,13 +740,19 @@ try {
                 } catch (eW) {}
                 log("stream upstream error body: " + msgText.slice(0, 1500));
                 saveLastRequest(msgText);
-                // 429 且尚未向客户端写过任何数据 → 按 retry-after 等待后自动重试（最多 2 次）
-                if (wrapperError === 429 && !wrote && streamRetries < 2) {
+                // 429 且尚未向客户端写过任何数据 → 默认不自动重试，只登记全局冷却；
+                // 仅当用户显式把 max_429_retries 设为 1..3 时才做有上限的等待重试。
+                if (wrapperError === 429) noteRateLimitCooldown(wrapperRetryAfter || 40, "stream_429");
+                if (wrapperError === 401) {
+                  invalidateAccessToken();
+                  log("guard: stream upstream 401, discarded captured access token");
+                }
+                if (wrapperError === 429 && !wrote && streamRetries < GUARD.max429Retries) {
                   try { await reader.cancel(); } catch (eC) {}
                   const waitSec = wrapperRetryAfter || 40;
                   streamRetries++;
                   log("upstream 429 (stream): retry #" + streamRetries + " after " + waitSec + "s");
-                  await sleepMs(waitSec * 1000 + 1500);
+                  await sleepMs(waitSec * 1000 + GUARD.retryAfterBufferMs);
                   const up2 = await resendUpstream();
                   if (!up2.ok) {
                     const t2 = await up2.text().catch(() => "");
@@ -661,11 +803,13 @@ try {
               const errObj = data.error || {};
               const code = errObj.code || data.code || "upstream_error";
               const isRate = (code === "model_rate_limited" || code === "model_account_concurrency_limited" || errObj.type === "rate_limit_error" || /rate.?limit|too many|faster/i.test(String(code) + " " + String(errObj.message || "")));
-              if (isRate && nonStreamRetries < 2) {
-                log("non-stream rate limit (" + code + "), retry #" + (nonStreamRetries + 1) + " after 41.5s");
+              if (isRate) noteRateLimitCooldown(Number(data.retry_after_seconds) || 40, "nonstream_" + code);
+              if (isRate && nonStreamRetries < GUARD.max429Retries) {
+                const waitSec = Number(data.retry_after_seconds) || 40;
+                log("non-stream rate limit (" + code + "), retry #" + (nonStreamRetries + 1) + " after " + waitSec + "s");
                 saveLastRequest(finalText);
                 nonStreamRetries++;
-                await new Promise((r) => setTimeout(r, 41500));
+                await new Promise((r) => setTimeout(r, waitSec * 1000 + GUARD.retryAfterBufferMs));
                 upstream = await resendUpstream();
                 if (!upstream.ok) {
                   const t2 = await upstream.text().catch(() => "");
@@ -719,8 +863,9 @@ try {
       } catch (e) {
         log("handleCompletions error: " + (e.stack || e));
         if (!res.headersSent) {
-          res.writeHead(500, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: { message: String(e.message || e), type: "proxy_error" } }));
+          const status = Number(e && e.statusCode) || 500;
+          res.writeHead(status, { "content-type": "application/json", ...(status === 429 ? { "retry-after": "5" } : {}) });
+          res.end(JSON.stringify({ error: { message: String(e.message || e), type: (e && e.code) || "proxy_error" } }));
         } else {
           try { res.end(); } catch (e2) {}
         }
@@ -1234,7 +1379,9 @@ try {
     if (typeof globalThis !== "undefined" && globalThis.__FREECODE_PROXY_TEST__) {
       globalThis.__freecodeProxyInternals = {
         responsesToChat, responsesContentToChat, responsesToolToChatFunction,
-        responsesUsage, chatCompletionToResponse, createResponsesStream, handleResponses
+        responsesUsage, chatCompletionToResponse, createResponsesStream, handleResponses,
+        tokenState, acceptAppAccessToken, invalidateAccessToken, jwtExpiryMs, getAccessToken, captureHeaders,
+        GUARD, guardState, runGuardedInference, noteRateLimitCooldown, readCredential, dpopProof
       };
     }
 
@@ -1243,8 +1390,8 @@ try {
       electron.app.whenReady().then(() => {
         log("app ready, starting proxy");
         startServer();
-        // 预热 token
-        getAccessToken().then(() => log("token prewarmed")).catch(e => log("prewarm fail: " + e.message));
+        // 只等待/观察 App 自己产生 access token，不主动刷新、不写回凭证
+        getAccessToken().then(() => log("access token observed from app")).catch(e => log("waiting for app access token: " + e.message));
       }).catch(e => log("whenReady fail: " + e.message));
     } else {
       startServer();

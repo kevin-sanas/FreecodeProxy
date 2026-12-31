@@ -15,6 +15,7 @@
 - **本地 OpenAI 接口**：`/v1/models`、`/v1/chat/completions`、`/v1/responses`（OpenAI Responses API，Codex 用）、`/v1/quota`
 - **Chat Completions**：流式 SSE、非流式、图片、`reasoning_content`
 - **Responses API**（1.2.0 新增）：非流式 + SSE 流式（`response.created` / `output_text.delta` / `function_call_arguments.delta` / `response.completed` 等事件）、`instructions`、function 工具与 Codex 的 custom（自由文本）工具调用及回程
+- **风控防护**（1.3.0 新增）：反代不再独立刷新 freecode 的 refresh token，只借用 App 自己的 access token；推理请求串行排队、限速、全局 429 冷却，默认关闭自动重试
 - **支持工具调用**：`tools` / `tool_choice` / `tool_calls` / `tool_result` 全链路映射，可直接在客户端里改代码
 - **控制面板**：查看免费额度（百分比、重置时间、tokens、并发槽）、启动 freecode、一键复制接入参数、安装/修复/卸载补丁
 - **自动接入**：WorkBuddy、DeepSeek Harness 自动配置；Codex、Grok Build 提供一键配置/还原脚本；Trae CN 手动添加一次
@@ -122,6 +123,45 @@ python integrations.py grokbuild-remove
 
 本机安装的 Antigravity 2.37.0（Google 的 Electron IDE + `language_server.exe`）没有面向用户的“自定义 OpenAI 兼容 Base URL / BYOK Provider”设置，模型请求与它的账号和后端绑定。因此仅靠修改本反向代理无法让 Antigravity 直接接入；本版本不提供 Antigravity 的配置脚本，也不修改其安装文件。若后续版本开放自定义 Provider，按通用 Base URL / Key / 模型名填写即可。
 
+## 🛡️ 风控防护（v1.3.0）
+
+> 重要：freecode 的 refresh token 是一次性轮换的。此前 hook 自己会刷新并回写 `session.json`，若同时与 freecode App 的刷新撞在一起，同一个 refresh token 可能被提交两次，触发服务端重放检测并撤销设备。**1.3.0 已移除这条路径。已失效的账号/设备登录仍需 freecode 官方恢复；本更新只防止后续再次发生，不绕过官方风控。**
+
+### 1. 凭证只读借用（不再抢刷新）
+
+- hook 不再调用 `auth.freecode.sh/api/auth/oauth2/token`，也不再写 `session.json`；`refreshToken` 不会被反代使用或保存到反代内存状态。
+- 只从 freecode App 自己的出站请求头中捕获 `Authorization: DPoP <access_token>`，仅保存在内存；不写日志、不落盘。
+- 同一个 access token 被重复观察到不会延长有效期；上游返回 401 时立即丢弃并加入失效记录，旧 token 即使被重发也不会被重新捕获。
+- access token 过期后反代最多等 6 秒让 App 自己产生新 token；若没有，接口返回 `503` 和 `token_unavailable`。此时打开/操作一下 freecode App（或重启 App 让它自行刷新）后再重试即可，反代不会主动刷新。
+
+### 2. 请求调度保护
+
+所有 `/v1/chat/completions` 和 `/v1/responses` 推理共用同一个本地闸门：
+
+| `config.json` 字段 | 默认 | 可调范围 | 作用 |
+|---|---|---|---|
+| `max_concurrent_requests` | `1` | 1–8 | 同时发往上游的推理请求数，默认完全串行 |
+| `min_request_interval_ms` | `1200` | 0–60000 | 两次上游推理的最小启动间隔 |
+| `max_requests_per_minute` | `30` | 0–600 | 本地滚动 1 分钟窗口上限；`0` 关闭 |
+| `max_queue_length` | `8` | 1–100 | 等待队列上限，满了立即返回 `429` / `proxy_queue_full`，不无限堆积 |
+| `retry_after_buffer_ms` | `2000` | 0–120000 | 上游给出 `Retry-After` 后额外多等的缓冲时间 |
+| `max_429_retries` | `0` | 0–3 | 遇到 429 时自动重试次数；默认关闭，交给客户端稍后重试 |
+| `rate_window_ms` | `60000` | 1000–3600000 | 每分钟窗口的滑动长度（一般不用改） |
+| `token_wait_ms` | `6000` | 0–10000 | 等待 App 产生 access token 的最长毫秒数 |
+
+这些字段都是可选的，不写就用默认值；修改后需要重启 freecode（或重新注入补丁并启动）生效。
+
+### 3. 429 全局冷却
+
+- 任何流式或非流式请求收到上游 429 / 限流错误，都会记录一个所有后续请求共享的 `cooldownUntil = now + Retry-After + retry_after_buffer_ms`。
+- 冷却期间队列不派发新的推理请求；即使客户端或代理内部产生重试，也不会绕过冷却直接重发。
+- 默认 `max_429_retries=0`：把上游错误如实返回给客户端，不再自动等待重试最多 2 次，避免多个客户端叠加放大成重试风暴。确有需要可显式设为 1–3。
+
+### 4. 边界
+
+- 反代只做本地保护闸，不能保证 freecode 官方不会限流或风控；遇到官方警告、账号异常或 `device_revoked` 应立即停用反代并通过官方渠道处理。
+- 1.3.0 没有在已拉黑/撤销的账号上做真实恢复验证（本机账号当前仍处于官方登录失败状态）；离线单元测试验证了“无刷新调用、同 token 不续期、401 丢弃旧 token、并发/间隔/RPM/冷却/队列上限”。
+
 ## 🖥️ 控制面板
 
 双击桌面 **FreeCode Proxy** 打开：
@@ -153,6 +193,7 @@ python test_client.py    # /v1/models + 非流式 + 流式
 python test_tools.py     # 工具调用（非流式 / 流式 / tool_result 回传）
 python test_responses_client.py  # /v1/responses 非流式、流式、工具调用
 node test_responses_adapter.js   # 离线：Responses 请求/响应/流式事件转换单元测试
+node test_guard_adapter.js       # 离线：只读 token 借用与并发/限速/冷却防护测试
 ```
 
 > **让改动生效**：反代代码运行在 freecode 主进程里（`freecode_proxy.js` 被注入 `app.asar`）。更新源码后，需要先完全退出 freecode，再在控制面板点「安装 / 修复补丁」或重新运行 `python install.py`，新 hook 才会被注入并随 freecode 启动；仅修改源码不会热更新正在运行的进程。
@@ -189,6 +230,7 @@ node test_responses_adapter.js   # 离线：Responses 请求/响应/流式事件
 | `quota.py` / `quota_gui.py` | 命令行额度 / 轻量悬浮窗 |
 | `test_client.py` / `test_tools.py` | 冒烟测试 / 工具调用测试 |
 | `test_responses_client.py` / `test_responses_adapter.js` | Responses API 在线冒烟测试 / 离线转换单元测试 |
+| `test_guard_adapter.js` | 凭证只读借用、并发闸门、最小间隔、RPM、429 冷却、队列上限离线测试 |
 | `packaging/installer_gui.py` | `FreeCodeProxy-Setup.exe` 安装程序源码 |
 | `version.json` | 当前版本号与更新说明，控制面板「检查更新」读取它 |
 | `docs/TECH_BREAKTHROUGH.md` | 简要说明：如何逆向 freecode、补丁怎么注入、上游协议要点与如何做新补丁 |
@@ -215,6 +257,8 @@ logs/                  运行日志、runtime.json
 - Responses 仅覆盖 Codex 需要的子集：`instructions`、`input`（message / function_call / custom_tool_call / function_call_output / custom_tool_call_output）、`tools`（function 与 custom）、`tool_choice`、`max_output_tokens`、`temperature`/`top_p`、流式与非流式。`reasoning` 条目不回传；内置宿主工具（`web_search`、`file_search`、`computer_use` 等）、`previous_response_id` / `store` 会话存储、`responses/{id}` 查询/取消未实现；`custom` 工具在内部被压成单字符串参数 `input` 的函数再还原
 - 上游模型固定为 `freecode/free`（DeepSeek 4.1 Flash），不是真正的 Codex/Grok/Antigravity 模型；图片输入、工具调用受上游免费额度与并发槽限制
 - 上游实际模型固定为 `freecode/free`；Anthropic 特有参数（`cache_control`、`top_k` 等）不做透传
+- 1.3.0 的凭证借用依赖 freecode App 在启动/使用过程中自己发起带 DPoP token 的 API 请求；若 App 长时间空闲且 token 过期，反代会返回 `503 token_unavailable`，需打开/操作或重启 App，反代不会代替 App 刷新
+- 这些防护只降低客户端侧触发限流/重放检测的风险，不改变 freecode 官方额度、并发和账号策略，也不保证账号不被官方风控
 - 免费额度受官方并发槽与每日上限限制；遇到 busy 稍等几秒重试
 
 ## 📄 License
