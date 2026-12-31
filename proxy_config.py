@@ -18,7 +18,7 @@ CONFIG_FILE = ROOT / "config.json"
 RUNTIME_FILE = ROOT / "logs" / "runtime.json"
 DEFAULT_PORT = 5218
 DEFAULT_KEY = "fcproxy-local-key-2026"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.3.0"
 REPO_SLUG = "kevin-sanas/FreecodeProxy"
 RELEASES_URL = "https://github.com/kevin-sanas/FreecodeProxy/releases/latest"
 
